@@ -5,6 +5,7 @@ use std::{
     cell::RefCell,
     collections::{BTreeMap, VecDeque},
     mem::size_of,
+    net::{Ipv4Addr, SocketAddr},
     sync::{
         atomic::{AtomicBool, AtomicU32, Ordering},
         Arc, Mutex,
@@ -16,8 +17,8 @@ use windows::{
     core::{w, PCWSTR},
     Win32::{
         Foundation::{
-            CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, FILETIME, HINSTANCE, HWND, LPARAM,
-            LRESULT, POINT, RECT, SYSTEMTIME, WPARAM,
+            CloseHandle, GetLastError, COLORREF, ERROR_ALREADY_EXISTS, FILETIME, HINSTANCE, HWND,
+            LPARAM, LRESULT, POINT, RECT, SYSTEMTIME, WPARAM,
         },
         Graphics::{
             Direct2D::{Common::*, *},
@@ -29,8 +30,9 @@ use windows::{
             },
             Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
             Gdi::{
-                BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromPoint,
-                MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
+                BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, GetMonitorInfoW,
+                GetStockObject, InvalidateRect, MonitorFromPoint, SetBkColor, SetTextColor,
+                DEFAULT_GUI_FONT, HBRUSH, HDC, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
             },
         },
         System::{
@@ -42,14 +44,19 @@ use windows::{
         },
         UI::{
             Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
-            Controls::MARGINS,
+            Controls::{EM_SETCUEBANNER, EM_SETLIMITTEXT, MARGINS},
             HiDpi::{
                 GetDpiForWindow, SetProcessDpiAwarenessContext,
                 DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
             },
+            Input::KeyboardAndMouse::{
+                RegisterHotKey, ReleaseCapture, SetCapture, SetFocus, UnregisterHotKey,
+                HOT_KEY_MODIFIERS,
+            },
             Shell::{
-                ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD,
-                NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+                ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP,
+                NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK,
+                NOTIFYICONDATAW,
             },
             WindowsAndMessaging::*,
         },
@@ -60,6 +67,8 @@ const WM_SHOW: u32 = WM_APP + 2;
 const WM_UPDATE: u32 = WM_APP + 3;
 const WM_ACTION_RESULT: u32 = WM_APP + 4;
 const WM_FIT: u32 = WM_APP + 5;
+const SEARCH_ID: usize = 1000;
+const HOTKEY_ID: i32 = 42;
 const CLASS: PCWSTR = w!("Portbar.Native.Window");
 type Key = (u32, u64);
 fn key(s: &Service) -> Key {
@@ -91,13 +100,25 @@ fn truncate(s: &str, n: usize) -> String {
         s.to_owned()
     }
 }
+#[derive(Clone)]
+struct StoppedService {
+    name: String,
+    project: Option<std::path::PathBuf>,
+    ports: Vec<u16>,
+    at: Instant,
+}
 #[derive(Clone, Default)]
 struct Snapshot {
     services: Arc<Vec<Service>>,
     runs: Arc<Vec<crate::runs::Run>>,
     history: Arc<BTreeMap<Key, VecDeque<f32>>>,
+    issues: Arc<BTreeMap<Key, portbar_core::issue::Issue>>,
+    lan: Arc<Vec<Ipv4Addr>>,
+    stopped: Arc<Vec<StoppedService>>,
+    modified: Arc<BTreeMap<String, u64>>,
     error: Option<String>,
     action: Option<String>,
+    action_at: Option<Instant>,
     ready: bool,
 }
 #[derive(Clone, Copy)]
@@ -215,6 +236,7 @@ unsafe fn apply_glass(hwnd: HWND, requested: bool, th: Theme) -> bool {
 }
 struct Renderer {
     factory: ID2D1Factory,
+    icon_cache: RefCell<BTreeMap<String, Option<ID2D1Bitmap>>>,
     glass: bool,
     mono: IDWriteTextFormat,
     target: ID2D1HwndRenderTarget,
@@ -287,6 +309,7 @@ impl Renderer {
         mono.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
         Ok(Self {
             factory,
+            icon_cache: RefCell::new(BTreeMap::new()),
             glass,
             mono,
             target,
@@ -297,6 +320,56 @@ impl Renderer {
             width: wpx as f32 / scale,
             height: hpx as f32 / scale,
         })
+    }
+
+    unsafe fn project_icon(
+        &self,
+        project: &std::path::Path,
+        custom: Option<&std::path::Path>,
+        x: f32,
+        y: f32,
+    ) -> bool {
+        let key = portbar_core::windows_path_key(project)
+            + "|"
+            + &custom
+                .map(portbar_core::windows_path_key)
+                .unwrap_or_default();
+        let mut cache = self.icon_cache.borrow_mut();
+        if !cache.contains_key(&key) {
+            if cache.len() >= 32 {
+                return false;
+            }
+            let asset = custom
+                .map(std::path::Path::to_owned)
+                .or_else(|| crate::project_icons::discover(project));
+            cache.insert(
+                key.clone(),
+                asset
+                    .as_deref()
+                    .and_then(|path| crate::project_icons::bitmap(&self.target, path)),
+            );
+        }
+        let Some(Some(bitmap)) = cache.get(&key) else {
+            return false;
+        };
+        let size = bitmap.GetSize();
+        let scale = 16_f32 / size.width.max(size.height).max(1.);
+        let width = size.width * scale;
+        let height = size.height * scale;
+        let pos = rect(
+            x + (16. - width) / 2.,
+            y + (16. - height) / 2.,
+            x + (16. + width) / 2.,
+            y + (16. + height) / 2.,
+        );
+        self.target.DrawBitmap(
+            bitmap,
+            Some(&pos),
+            1.,
+            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+            None,
+        );
+        true
     }
     unsafe fn txt(&self, s: &str, fmt: &IDWriteTextFormat, r: D2D_RECT_F, c: u32) {
         if r.right <= r.left || r.bottom <= r.top {
@@ -371,6 +444,10 @@ enum Click {
     Open(Key),
     Stop(Key),
     Force(Key),
+    Lan(Key),
+    SearchClear,
+    ManagedLog(Key),
+    ManagedRestart(Key),
     Quit,
 }
 struct Hit {
@@ -388,19 +465,34 @@ struct State {
     run_ids: Vec<String>,
     favorite_scripts: Vec<portbar_core::scripts::Script>,
     qa: bool,
+    search: HWND,
+    query: String,
+    search_brush: Option<HBRUSH>,
+    panel_visible: Arc<AtomicBool>,
+    notified_runs: std::collections::BTreeSet<String>,
+    notified_services: std::collections::BTreeSet<Key>,
+    notifications_ready: bool,
+    last_alert: Option<String>,
     full_cmd: Option<Key>,
     content_bottom: f32,
     shared: Arc<Mutex<Snapshot>>,
     running: Arc<AtomicBool>,
     refresh: Arc<AtomicU32>,
     retention: Arc<AtomicU32>,
+    forget: Arc<AtomicU32>,
+    refresh_now: Arc<AtomicBool>,
+    clear_history: Arc<AtomicBool>,
     renderer: Option<Renderer>,
     detail: Option<Key>,
     scroll: f32,
     limit: f32,
     hits: Vec<Hit>,
     hover: Option<Click>,
+    drag_pin: Option<(std::path::PathBuf, f32)>,
     icon: NOTIFYICONDATAW,
+    default_icon: HICON,
+    owned_icon: Option<HICON>,
+    icon_key: Option<crate::tray_icon::IconKey>,
     taskbar_created: u32,
     opened: bool,
     modal: bool,
@@ -557,6 +649,7 @@ unsafe fn paint(hwnd: HWND, state: &mut State) -> windows::core::Result<()> {
             .services
             .iter()
             .filter(|s| state.prefs.show_other || s.location.is_some())
+            .filter(|s| portbar_core::issue::matches_search(s, &state.query))
             .filter(|s| {
                 !state.prefs.hidden_patterns.iter().any(|p| {
                     !p.is_empty() && s.root.command.to_lowercase().contains(&p.to_lowercase())
@@ -575,7 +668,10 @@ unsafe fn paint(hwnd: HWND, state: &mut State) -> windows::core::Result<()> {
                 .len()
         })
         .sum::<usize>();
-    let issues = services.iter().filter(|s| s.detached).count();
+    let issues = services
+        .iter()
+        .filter(|s| snapshot.issues.get(&key(s)).is_some_and(|i| i.any()))
+        .count();
     let had_footer = issues > 0 || snapshot.action.is_some();
     let footer = if had_footer { h - 33. } else { h };
     state.content_bottom = footer;
@@ -630,7 +726,14 @@ unsafe fn paint(hwnd: HWND, state: &mut State) -> windows::core::Result<()> {
         click: Click::Menu,
     });
     r.line(0., 40., w, 40., th.divider, 1.);
-    let top = 41.;
+    r.box_round(rect(13., 45., w - 13., 72.), 7., th.card);
+    r.txt("⌕", &r.title, rect(19., 46., 38., 70.), th.muted);
+    r.txt("×", &r.title, rect(w - 34., 46., w - 15., 70.), th.muted);
+    state.hits.push(Hit {
+        r: rect(w - 35., 44., w - 12., 73.),
+        click: Click::SearchClear,
+    });
+    let top = 76.;
     r.target
         .PushAxisAlignedClip(&rect(0., top, w, footer), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     let mut y = top - state.scroll;
@@ -656,22 +759,32 @@ unsafe fn paint(hwnd: HWND, state: &mut State) -> windows::core::Result<()> {
     let mut projects: BTreeMap<String, (Option<std::path::PathBuf>, Vec<&Service>)> =
         BTreeMap::new();
     for p in &state.prefs.pinned {
-        projects.insert(portbar_core::windows_path_key(p), (Some(p.clone()), vec![]));
+        if state.query.is_empty()
+            || p.to_string_lossy()
+                .to_lowercase()
+                .contains(&state.query.to_lowercase())
+        {
+            projects.insert(portbar_core::windows_path_key(p), (Some(p.clone()), vec![]));
+        }
     }
     for s in services {
-        let path = s.location.as_ref().map(|l| l.repo.clone()).or_else(|| {
-            let cwd = portbar_core::windows_path_key(s.root.cwd.as_deref()?);
-            state
-                .prefs
-                .pinned
-                .iter()
-                .filter(|p| {
-                    let key = portbar_core::windows_path_key(p);
-                    cwd == key || cwd.starts_with(&(key + "\\"))
+        let path = managed_run(&snapshot, s)
+            .map(|r| r.script.cwd.clone())
+            .or_else(|| {
+                s.location.as_ref().map(|l| l.repo.clone()).or_else(|| {
+                    let cwd = portbar_core::windows_path_key(s.root.cwd.as_deref()?);
+                    state
+                        .prefs
+                        .pinned
+                        .iter()
+                        .filter(|p| {
+                            let key = portbar_core::windows_path_key(p);
+                            cwd == key || cwd.starts_with(&(key + "\\"))
+                        })
+                        .max_by_key(|p| p.as_os_str().len())
+                        .cloned()
                 })
-                .max_by_key(|p| p.as_os_str().len())
-                .cloned()
-        });
+            });
         let k = path
             .as_ref()
             .map(|p| portbar_core::windows_path_key(p))
@@ -686,11 +799,20 @@ unsafe fn paint(hwnd: HWND, state: &mut State) -> windows::core::Result<()> {
         .runs
         .iter()
         .filter(|r| {
-            r.active()
-                || !r.ended.is_some_and(|end| {
-                    cutoff.saturating_sub(end)
-                        > state.prefs.forget_hours.clamp(1, 720) as u64 * 3600000
-                })
+            (state.query.is_empty()
+                || format!(
+                    "{} {} {}",
+                    r.script.name,
+                    r.script.cwd.display(),
+                    r.script.command
+                )
+                .to_lowercase()
+                .contains(&state.query.to_lowercase()))
+                && (r.active()
+                    || !r.ended.is_some_and(|end| {
+                        cutoff.saturating_sub(end)
+                            > state.prefs.forget_hours.clamp(1, 720) as u64 * 3600000
+                    }))
         })
         .collect::<Vec<_>>();
     for run in &visible_runs {
@@ -698,6 +820,21 @@ unsafe fn paint(hwnd: HWND, state: &mut State) -> windows::core::Result<()> {
         projects
             .entry(portbar_core::windows_path_key(p))
             .or_insert((Some(p.clone()), vec![]));
+    }
+    for item in snapshot.stopped.iter().filter(|r| {
+        state.query.is_empty()
+            || format!("{} {:?} {:?}", r.name, r.project, r.ports)
+                .to_lowercase()
+                .contains(&state.query.to_lowercase())
+    }) {
+        let k = item
+            .project
+            .as_ref()
+            .map(|p| portbar_core::windows_path_key(p))
+            .unwrap_or_else(|| "~other".into());
+        if item.project.is_some() || state.prefs.show_other {
+            projects.entry(k).or_insert((item.project.clone(), vec![]));
+        }
     }
     let mut projects: Vec<_> = projects.into_iter().collect();
     projects.sort_by_key(|(k, (p, rows))| {
@@ -718,13 +855,21 @@ unsafe fn paint(hwnd: HWND, state: &mut State) -> windows::core::Result<()> {
     });
     if snapshot.ready && projects.is_empty() {
         r.txt(
-            "Nothing running",
+            if state.query.is_empty() {
+                "Nothing running"
+            } else {
+                "No matching services"
+            },
             &r.normal,
             rect(14., y + 20., w - 14., y + 45.),
             th.muted,
         );
         r.txt(
-            "Click + to add projects, or pin them in Settings.",
+            if state.query.is_empty() {
+                "Click + to add projects, or pin them in Settings."
+            } else {
+                "Try a different project, port, or framework."
+            },
             &r.small,
             rect(14., y + 47., w - 14., y + 67.),
             th.subtle,
@@ -732,6 +877,11 @@ unsafe fn paint(hwnd: HWND, state: &mut State) -> windows::core::Result<()> {
         y += 96.;
     }
     for (_group_key, (path, rows)) in projects {
+        let managed_active = path.as_ref().is_some_and(|p| {
+            visible_runs
+                .iter()
+                .any(|r| r.active() && same_path(&r.script.cwd, p))
+        });
         let name = path
             .as_ref()
             .and_then(|p| p.file_name())
@@ -748,24 +898,57 @@ unsafe fn paint(hwnd: HWND, state: &mut State) -> windows::core::Result<()> {
                 .is_some_and(|l| l.worktree == l.repo);
         y += 10.;
         let mut x = 14.;
-        if state.prefs.show_project_icons {
-            r.box_round(rect(x, y + 1., x + 16., y + 17.), 4., th.card);
-            r.txt("▱", &r.small, rect(x + 3., y, x + 16., y + 18.), th.muted);
+        let mode = path
+            .as_ref()
+            .and_then(|p| {
+                state
+                    .prefs
+                    .project_icon_modes
+                    .iter()
+                    .find(|(key, _)| same_path(key, p))
+                    .map(|(_, m)| m.as_str())
+            })
+            .unwrap_or("auto");
+        if state.prefs.show_project_icons && mode != "off" {
+            let custom = path.as_ref().and_then(|p| {
+                state
+                    .prefs
+                    .project_icon_files
+                    .iter()
+                    .find(|(key, _)| same_path(key, p))
+                    .map(|(_, icon)| icon.as_path())
+            });
+            if mode == "brand"
+                || !path
+                    .as_ref()
+                    .is_some_and(|p| r.project_icon(p, custom, x, y + 1.))
+            {
+                r.box_round(rect(x, y + 1., x + 16., y + 17.), 4., th.card);
+                if let Some(service) = rows.first() {
+                    r.brand(&service.kind.id, x, y + 1., 16., th);
+                } else {
+                    r.txt("▱", &r.small, rect(x + 3., y, x + 16., y + 18.), th.muted);
+                }
+            }
             x += 23.;
         }
-        let display = truncate(&name, 35);
+        let display = truncate(&name, ((w - 155.) / 7.).clamp(12., 35.) as usize);
         let named = (display.chars().count() as f32 * 6.6).min(205.).max(34.);
         r.txt(
             &display,
             &r.section,
             rect(x, y, x + named + 12., y + 19.),
-            if rows.is_empty() { th.muted } else { th.ink },
+            if rows.is_empty() && !managed_active {
+                th.muted
+            } else {
+                th.ink
+            },
         );
         if single {
             if let Some(l) = rows.first().and_then(|s| s.location.as_ref()) {
                 let label = format!("• {}", truncate(&l.branch, 15));
                 let chipx = x + named + 9.;
-                let chipw = (label.chars().count() as f32 * 6.5 + 10.).min(w - chipx - 40.);
+                let chipw = (label.chars().count() as f32 * 6.5 + 10.).min(w - chipx - 123.);
                 if chipw > 14. {
                     r.box_round(rect(chipx, y + 2., chipx + chipw, y + 17.), 4., th.card);
                     r.txt(
@@ -781,7 +964,7 @@ unsafe fn paint(hwnd: HWND, state: &mut State) -> windows::core::Result<()> {
             let idx = state.paths.len();
             state.paths.push(p.clone());
             r.txt(
-                if rows.is_empty() {
+                if rows.is_empty() && !managed_active {
                     "Stopped  •••"
                 } else {
                     "•••"
@@ -867,7 +1050,21 @@ unsafe fn paint(hwnd: HWND, state: &mut State) -> windows::core::Result<()> {
                     &format!(
                         "{}{}",
                         run.status,
-                        run.exit.map(|n| format!(" ({n})")).unwrap_or_default()
+                        if run.status == "stopped" {
+                            String::new()
+                        } else {
+                            run.exit
+                                .map(|n| {
+                                    if n == 0xc000013a {
+                                        " (Ctrl+C)".into()
+                                    } else if n > 0xffff {
+                                        format!(" ({n:#x})")
+                                    } else {
+                                        format!(" ({n})")
+                                    }
+                                })
+                                .unwrap_or_default()
+                        }
                     ),
                     &r.small,
                     rect(w - 150., y + 3., w - 68., y + 29.),
@@ -981,7 +1178,7 @@ unsafe fn paint(hwnd: HWND, state: &mut State) -> windows::core::Result<()> {
                 if state.prefs.compact {
                     tx = px;
                 }
-                if service.detached {
+                if snapshot.issues.get(&k).is_some_and(|i| i.any()) {
                     r.dot(tx + 3., cy + 9., 3., th.amber);
                     if !state.prefs.compact {
                         r.txt(
@@ -1091,10 +1288,10 @@ unsafe fn paint(hwnd: HWND, state: &mut State) -> windows::core::Result<()> {
             if expanded {
                 let dx = 44.;
                 let right = w - 16.;
-                if service.detached {
+                if snapshot.issues.get(&k).is_some_and(|i| i.any()) {
                     r.dot(dx + 3., y + 8., 3., th.amber);
                     r.txt(
-                        "Launcher or parent is gone.",
+                        &snapshot.issues.get(&k).copied().unwrap_or_default().label(),
                         &r.small,
                         rect(dx + 11., y, right, y + 18.),
                         th.muted,
@@ -1172,6 +1369,24 @@ unsafe fn paint(hwnd: HWND, state: &mut State) -> windows::core::Result<()> {
                     ),
                     ("Bound", endpoints),
                     (
+                        "Status",
+                        snapshot
+                            .issues
+                            .get(&k)
+                            .copied()
+                            .filter(|i| i.any())
+                            .map(|i| i.label())
+                            .unwrap_or_else(|| "Running".into()),
+                    ),
+                    ("Local URL", url(service).unwrap_or_else(|| "—".into())),
+                    (
+                        "LAN URL",
+                        portbar_core::issue::lan_urls(service, &snapshot.lan)
+                            .first()
+                            .cloned()
+                            .unwrap_or_else(|| "Local only / unavailable".into()),
+                    ),
+                    (
                         "Exposure",
                         if service.endpoints.iter().all(|p| local_only(&p.address)) {
                             "Local only".into()
@@ -1248,6 +1463,9 @@ unsafe fn paint(hwnd: HWND, state: &mut State) -> windows::core::Result<()> {
                     ("↗", Click::Open(k)),
                     ("⛓", Click::CopyUrl(k)),
                     ("▱", Click::Folder(k)),
+                    ("LAN", Click::Lan(k)),
+                    ("Log", Click::ManagedLog(k)),
+                    ("↻", Click::ManagedRestart(k)),
                 ];
                 let mut bx = dx;
                 for (label, click) in btns {
@@ -1256,6 +1474,10 @@ unsafe fn paint(hwnd: HWND, state: &mut State) -> windows::core::Result<()> {
                         || (matches!(click, Click::Folder(_))
                             && service.root.cwd.is_none()
                             && service.location.is_none())
+                        || (matches!(click, Click::Lan(_))
+                            && portbar_core::issue::lan_urls(service, &snapshot.lan).is_empty())
+                        || (matches!(click, Click::ManagedLog(_) | Click::ManagedRestart(_))
+                            && managed_run(&snapshot, service).is_none())
                     {
                         continue;
                     }
@@ -1283,6 +1505,9 @@ unsafe fn paint(hwnd: HWND, state: &mut State) -> windows::core::Result<()> {
                     bx += 34.;
                 }
                 if crate::control::allowed(service) {
+                    if bx > right - 86. {
+                        y += 29.;
+                    }
                     let stop = rect(right - 82., y, right - 32., y + 23.);
                     let force = rect(right - 30., y, right, y + 23.);
                     r.box_round(stop, 5., th.card);
@@ -1310,6 +1535,50 @@ unsafe fn paint(hwnd: HWND, state: &mut State) -> windows::core::Result<()> {
                 }
                 y += 32.;
             }
+        }
+        for stopped in snapshot
+            .stopped
+            .iter()
+            .filter(|item| match (&item.project, &path) {
+                (Some(a), Some(b)) => same_path(a, b),
+                (None, None) => true,
+                _ => false,
+            })
+            .filter(|item| {
+                state.query.is_empty()
+                    || format!("{} {:?}", item.name, item.ports)
+                        .to_lowercase()
+                        .contains(&state.query.to_lowercase())
+            })
+            .take(20)
+        {
+            r.dot(27., y + 14., 3., th.subtle);
+            r.txt(
+                &truncate(&stopped.name, 30),
+                &r.small,
+                rect(39., y + 1., w - 150., y + 29.),
+                th.subtle,
+            );
+            let ports = stopped
+                .ports
+                .iter()
+                .take(3)
+                .map(|n| format!(":{n}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            r.txt(
+                &ports,
+                &r.mono,
+                rect(w - 150., y + 1., w - 66., y + 29.),
+                th.subtle,
+            );
+            r.txt(
+                "Stopped",
+                &r.small,
+                rect(w - 64., y + 1., w - 12., y + 29.),
+                th.subtle,
+            );
+            y += 29.;
         }
     }
     r.target.PopAxisAlignedClip();
@@ -1343,14 +1612,166 @@ unsafe fn paint(hwnd: HWND, state: &mut State) -> windows::core::Result<()> {
     Ok(())
 }
 
+fn tray_key(s: &State, snapshot: &Snapshot) -> crate::tray_icon::IconKey {
+    let mut dots = [0u8; 4];
+    let mut group = std::collections::BTreeMap::<String, u8>::new();
+    for service in snapshot.services.iter() {
+        let project = service
+            .location
+            .as_ref()
+            .map(|l| portbar_core::windows_path_key(&l.repo))
+            .or_else(|| {
+                service
+                    .root
+                    .cwd
+                    .as_ref()
+                    .map(|p| portbar_core::windows_path_key(p))
+            })
+            .unwrap_or_else(|| format!("other:{}", service.root.pid));
+        let issue = snapshot.issues.get(&key(service)).is_some_and(|i| i.any());
+        group
+            .entry(project)
+            .and_modify(|v| *v = (*v).max(if issue { 3 } else { 2 }))
+            .or_insert(if issue { 3 } else { 2 });
+    }
+    for run in snapshot
+        .runs
+        .iter()
+        .filter(|r| r.active() || r.status == "crashed")
+    {
+        let k = portbar_core::windows_path_key(&run.script.cwd);
+        let v = if run.status == "crashed" { 3 } else { 2 };
+        group.entry(k).and_modify(|a| *a = (*a).max(v)).or_insert(v);
+    }
+    let mut fill = 0;
+    for p in s.prefs.pinned.iter().take(4) {
+        let k = portbar_core::windows_path_key(p);
+        dots[fill] = group.remove(&k).unwrap_or(1);
+        fill += 1;
+    }
+    for (_, status) in group.into_iter().take(4 - fill) {
+        dots[fill] = status;
+        fill += 1;
+    }
+    crate::tray_icon::IconKey {
+        mode: s.prefs.tray_mode.clone(),
+        dots,
+        count: if s.prefs.tray_mode == "count" {
+            snapshot.services.len()
+        } else {
+            0
+        },
+    }
+}
 unsafe fn notify(hwnd: HWND, state: &mut State) {
     state.icon.hWnd = hwnd;
-    let count = snap(state).services.len();
+    let snapshot = snap(state);
+    let count = snapshot.services.len();
     let label = wide(&format!("Portbar — {count} running services"));
     state.icon.szTip = [0; 128];
     let n = label.len().min(128);
     state.icon.szTip[..n].copy_from_slice(&label[..n]);
-    let _ = Shell_NotifyIconW(NIM_MODIFY, &state.icon);
+    let new_key = tray_key(state, &snapshot);
+    if state.icon_key.as_ref() != Some(&new_key) {
+        let dynamic = if new_key.mode == "plain" {
+            None
+        } else {
+            crate::tray_icon::render(&new_key)
+        };
+        let new_icon = dynamic.unwrap_or(state.default_icon);
+        let prior = state.owned_icon;
+        let old = state.icon.hIcon;
+        state.icon.hIcon = new_icon;
+        if Shell_NotifyIconW(NIM_MODIFY, &state.icon).as_bool() {
+            state.owned_icon = dynamic;
+            state.icon_key = Some(new_key);
+            if let Some(h) = prior {
+                let _ = DestroyIcon(h);
+            }
+        } else {
+            state.icon.hIcon = old;
+            if let Some(h) = dynamic {
+                let _ = DestroyIcon(h);
+            }
+        }
+    } else {
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &state.icon);
+    }
+    let crashed = snapshot
+        .runs
+        .iter()
+        .filter(|r| r.status == "crashed")
+        .map(|r| r.id.clone())
+        .collect::<std::collections::BTreeSet<_>>();
+    let not_responding = snapshot
+        .issues
+        .iter()
+        .filter(|(_, i)| i.not_responding)
+        .map(|(k, _)| *k)
+        .collect::<std::collections::BTreeSet<_>>();
+    if state.notifications_ready && state.prefs.notifications {
+        let alert = if let Some(id) = crashed.difference(&state.notified_runs).next() {
+            state.last_alert = Some(id.clone());
+            snapshot
+                .runs
+                .iter()
+                .find(|r| &r.id == id)
+                .map(|r| format!("{} crashed. Click to open its log.", r.script.name))
+        } else if let Some(k) = not_responding.difference(&state.notified_services).next() {
+            state.last_alert = None;
+            snapshot
+                .services
+                .iter()
+                .find(|s| key(s) == *k)
+                .map(|s| format!("{} is not responding. Click to open Portbar.", s.kind.name))
+        } else {
+            None
+        };
+        if let Some(alert) = alert {
+            let mut balloon = state.icon;
+            balloon.uFlags = NIF_INFO;
+            balloon.dwInfoFlags = NIIF_WARNING;
+            let caption = wide("Portbar issue");
+            let msg = wide(&truncate(&alert, 240));
+            balloon.szInfoTitle = [0; 64];
+            balloon.szInfoTitle[..caption.len()].copy_from_slice(&caption);
+            balloon.szInfo = [0; 256];
+            let n = msg.len().min(255);
+            balloon.szInfo[..n].copy_from_slice(&msg[..n]);
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &balloon);
+        }
+    }
+    state.notified_runs = crashed;
+    state.notified_services = not_responding;
+    state.notifications_ready = true;
+}
+
+fn rgbref(rgb: u32) -> COLORREF {
+    COLORREF(((rgb & 0xff) << 16) | (rgb & 0xff00) | ((rgb >> 16) & 0xff))
+}
+unsafe fn place_search(hwnd: HWND) {
+    let mut rc = RECT::default();
+    if GetClientRect(hwnd, &mut rc).is_err() {
+        return;
+    }
+    let dpi = GetDpiForWindow(hwnd).max(96) as f32 / 96.;
+    if let Some(edit) = with_state(|s| s.search) {
+        let _ = SetWindowPos(
+            edit,
+            HWND::default(),
+            (40. * dpi) as i32,
+            (49. * dpi) as i32,
+            (rc.right - (75. * dpi) as i32).max(40),
+            (21. * dpi) as i32,
+            SWP_NOACTIVATE | SWP_NOZORDER,
+        );
+    }
+}
+unsafe fn install_hotkey(hwnd: HWND, text: &str) -> bool {
+    let Some((mods, vk)) = portbar_core::issue::parse_hotkey(text) else {
+        return false;
+    };
+    RegisterHotKey(hwnd, HOTKEY_ID, HOT_KEY_MODIFIERS(mods), vk).is_ok()
 }
 unsafe fn position(hwnd: HWND) {
     let mut p = POINT::default();
@@ -1386,15 +1807,21 @@ unsafe fn show(hwnd: HWND) {
     position(hwnd);
     with_state(|s| {
         s.opened = true;
+        s.panel_visible.store(true, Ordering::Release);
         s.renderer = None;
     });
     let _ = ShowWindow(hwnd, SW_SHOW);
     let _ = SetForegroundWindow(hwnd);
+    place_search(hwnd);
+    if let Some(edit) = with_state(|s| s.search) {
+        let _ = SetFocus(edit);
+    }
     let _ = InvalidateRect(hwnd, None, false);
 }
 unsafe fn hide(hwnd: HWND) {
     with_state(|s| {
         s.opened = false;
+        s.panel_visible.store(false, Ordering::Release);
         s.renderer = None;
     });
     let _ = ShowWindow(hwnd, SW_HIDE);
@@ -1409,7 +1836,8 @@ fn hit(s: &State, x: f32, y: f32) -> Option<Click> {
         .iter()
         .rev()
         .find(|h| {
-            (matches!(h.click, Click::Menu | Click::Add) || (y >= 41. && y <= s.content_bottom))
+            (matches!(h.click, Click::Menu | Click::Add | Click::SearchClear)
+                || (y >= 76. && y <= s.content_bottom))
                 && h.has(x, y)
         })
         .map(|h| h.click)
@@ -1474,6 +1902,40 @@ unsafe fn choose_folder(hwnd: HWND) -> Option<std::path::PathBuf> {
     CoUninitialize();
     result
 }
+
+unsafe fn choose_icon(hwnd: HWND) -> Option<std::path::PathBuf> {
+    use windows::Win32::{
+        System::Com::{
+            CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
+            COINIT_APARTMENTTHREADED,
+        },
+        UI::Shell::{
+            FileOpenDialog, IFileOpenDialog, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM,
+            SIGDN_FILESYSPATH,
+        },
+    };
+    if CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_err() {
+        return None;
+    }
+    let selected = (|| {
+        let dlg: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        dlg.SetOptions(dlg.GetOptions().ok()? | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST)
+            .ok()?;
+        dlg.SetTitle(w!("Choose a project icon")).ok()?;
+        dlg.Show(hwnd).ok()?;
+        let raw = dlg
+            .GetResult()
+            .ok()?
+            .GetDisplayName(SIGDN_FILESYSPATH)
+            .ok()?;
+        let p = raw.to_string().ok().map(std::path::PathBuf::from);
+        CoTaskMemFree(Some(raw.0.cast()));
+        p
+    })();
+    CoUninitialize();
+    selected
+}
 unsafe fn reveal(hwnd: HWND, p: &std::path::Path) {
     let v = wide(&p.display().to_string());
     let _ = ShellExecuteW(
@@ -1515,6 +1977,16 @@ unsafe fn popup(hwnd: HWND, menu: HMENU) -> i32 {
     id
 }
 
+fn managed_run<'a>(snapshot: &'a Snapshot, s: &Service) -> Option<&'a crate::runs::Run> {
+    snapshot.runs.iter().find(|run| {
+        run.active()
+            && (s.root.pid == run.child_pid
+                || s.members.contains(&run.child_pid)
+                || s.launchers
+                    .iter()
+                    .any(|p| p.pid == run.child_pid || p.pid == run.helper_pid))
+    })
+}
 fn same_path(a: &std::path::Path, b: &std::path::Path) -> bool {
     portbar_core::windows_path_key(a) == portbar_core::windows_path_key(b)
 }
@@ -1530,6 +2002,225 @@ fn project_scripts(
             .cloned(),
     );
     result
+}
+
+const QR_CLASS: PCWSTR = w!("Portbar.Native.QR");
+struct QrState {
+    hwnd: HWND,
+    url: String,
+    code: qrcode::QrCode,
+    renderer: Option<Renderer>,
+}
+thread_local! {static QR:RefCell<Option<QrState>>=const{RefCell::new(None)};}
+unsafe fn show_lan(hwnd: HWND, service: &Service) {
+    let urls = portbar_core::issue::lan_urls(service, &crate::lan::local_ipv4());
+    if urls.is_empty() {
+        show_message(hwnd,"LAN unavailable","This service is local-only or has no suitable IPv4 listener. Portbar does not change its bindings or firewall.",false);
+        return;
+    }
+    let url = if urls.len() == 1 {
+        urls[0].clone()
+    } else {
+        let Ok(m) = CreatePopupMenu() else {
+            return;
+        };
+        with_state(|s| s.modal = true);
+        for (i, url) in urls.iter().enumerate().take(32) {
+            let b = wide(url);
+            let _ = AppendMenuW(m, MF_STRING, i + 1, PCWSTR(b.as_ptr()));
+        }
+        let choice = popup(hwnd, m);
+        if choice < 1 {
+            return;
+        }
+        let Some(u) = urls.get(choice as usize - 1) else {
+            return;
+        };
+        u.clone()
+    };
+    open_qr(hwnd, url);
+}
+unsafe fn open_qr(owner: HWND, url: String) {
+    let Ok(code) = qrcode::QrCode::new(url.as_bytes()) else {
+        return;
+    };
+    if let Some(h) = QR.with(|q| {
+        let mut q = q.borrow_mut();
+        q.as_mut().map(|s| {
+            s.url = url.clone();
+            s.code = qrcode::QrCode::new(url.as_bytes()).unwrap();
+            s.hwnd
+        })
+    }) {
+        let _ = ShowWindow(h, SW_SHOW);
+        let _ = SetForegroundWindow(h);
+        let _ = InvalidateRect(h, None, false);
+        return;
+    }
+    let Ok(module) = GetModuleHandleW(PCWSTR::null()) else {
+        return;
+    };
+    let inst = HINSTANCE(module.0);
+    let wc = WNDCLASSEXW {
+        cbSize: size_of::<WNDCLASSEXW>() as u32,
+        hInstance: inst,
+        lpszClassName: QR_CLASS,
+        lpfnWndProc: Some(qr_proc),
+        hCursor: LoadCursorW(HINSTANCE::default(), IDC_ARROW).unwrap_or_default(),
+        ..Default::default()
+    };
+    RegisterClassExW(&wc);
+    let mut p = POINT::default();
+    let _ = GetCursorPos(&mut p);
+    let monitor = MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST);
+    let mut mi = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let _ = GetMonitorInfoW(monitor, &mut mi);
+    let w = 350;
+    let h = 390;
+    let x = (mi.rcWork.left + mi.rcWork.right - w) / 2;
+    let y = (mi.rcWork.top + mi.rcWork.bottom - h) / 2;
+    let Ok(h) = CreateWindowExW(
+        WS_EX_TOOLWINDOW,
+        QR_CLASS,
+        w!("Portbar — open on phone"),
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
+        x,
+        y,
+        w,
+        h,
+        HWND::default(),
+        None,
+        inst,
+        None,
+    ) else {
+        return;
+    };
+    QR.with(|q| {
+        *q.borrow_mut() = Some(QrState {
+            hwnd: h,
+            url,
+            code,
+            renderer: None,
+        })
+    });
+    let _ = ShowWindow(h, SW_SHOW);
+    let _ = SetForegroundWindow(h);
+    let _ = InvalidateRect(h, None, false);
+    let _ = owner;
+}
+unsafe extern "system" fn qr_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    match msg {
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let _ = BeginPaint(hwnd, &mut ps);
+            QR.with(|q| {
+                if let Some(s) = q.borrow_mut().as_mut() {
+                    if s.renderer.is_none() {
+                        s.renderer = Renderer::new(hwnd, false).ok();
+                    }
+                    if let Some(r) = s.renderer.as_ref() {
+                        let th = theme();
+                        r.target.BeginDraw();
+                        r.target.Clear(Some(&color(th.bg)));
+                        r.txt(
+                            "Scan on your phone",
+                            &r.title,
+                            rect(15., 10., r.width - 15., 37.),
+                            th.ink,
+                        );
+                        let n = s.code.width();
+                        let scale = ((r.width - 45.).min(r.height - 125.) / (n + 8) as f32)
+                            .floor()
+                            .max(1.);
+                        let size = (n + 8) as f32 * scale;
+                        let x = ((r.width - size) / 2.).floor();
+                        let y = 43.;
+                        if let (Ok(white), Ok(black)) = (
+                            r.target.CreateSolidColorBrush(&color(0xffffff), None),
+                            r.target.CreateSolidColorBrush(&color(0x000000), None),
+                        ) {
+                            r.target
+                                .FillRectangle(&rect(x, y, x + size, y + size), &white);
+                            for row in 0..n {
+                                for col in 0..n {
+                                    if s.code[(col, row)] == qrcode::Color::Dark {
+                                        let a = x + (col + 4) as f32 * scale;
+                                        let b = y + (row + 4) as f32 * scale;
+                                        r.target.FillRectangle(
+                                            &rect(a, b, a + scale, b + scale),
+                                            &black,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        r.txt(
+                            &s.url,
+                            &r.mono,
+                            rect(12., y + size + 5., r.width - 12., y + size + 28.),
+                            th.ink,
+                        );
+                        r.box_round(
+                            rect(18., r.height - 46., r.width - 18., r.height - 14.),
+                            6.,
+                            th.accent,
+                        );
+                        r.txt(
+                            "Copy LAN URL",
+                            &r.title,
+                            rect(
+                                r.width / 2. - 46.,
+                                r.height - 45.,
+                                r.width - 20.,
+                                r.height - 14.,
+                            ),
+                            0xffffff,
+                        );
+                        if r.target.EndDraw(None, None).is_err() {
+                            s.renderer = None;
+                        }
+                    }
+                }
+            });
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+        WM_ERASEBKGND => LRESULT(1),
+        WM_LBUTTONUP => {
+            let (_, y) = mouse(l, GetDpiForWindow(hwnd).max(96) as f32);
+            QR.with(|q| {
+                if let Some(s) = q.borrow().as_ref() {
+                    if s.renderer.as_ref().is_some_and(|r| y >= r.height - 46.) {
+                        let _ = copy_text(hwnd, &s.url);
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            if w.0 == 27 {
+                let _ = DestroyWindow(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_SIZE | WM_SETTINGCHANGE | WM_DPICHANGED => {
+            QR.with(|q| {
+                if let Some(s) = q.borrow_mut().as_mut() {
+                    s.renderer = None
+                }
+            });
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            QR.with(|q| *q.borrow_mut() = None);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, w, l),
+    }
 }
 unsafe fn show_message(hwnd: HWND, title: &str, message: &str, error: bool) {
     let title = wide(title);
@@ -1745,13 +2436,33 @@ unsafe fn open_log(owner: HWND, id: &str, name: &str) {
     let title = wide(&format!("Portbar — {name} log"));
     let mut rc = RECT::default();
     let _ = GetWindowRect(owner, &mut rc);
+    let monitor = MonitorFromPoint(
+        POINT {
+            x: rc.left,
+            y: rc.top,
+        },
+        MONITOR_DEFAULTTONEAREST,
+    );
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let _ = GetMonitorInfoW(monitor, &mut info);
+    let log_x = (rc.left - 670).clamp(
+        info.rcWork.left,
+        (info.rcWork.right - 660).max(info.rcWork.left),
+    );
+    let log_y = rc.top.clamp(
+        info.rcWork.top,
+        (info.rcWork.bottom - 440).max(info.rcWork.top),
+    );
     let Ok(hwnd) = CreateWindowExW(
         WS_EX_TOOLWINDOW,
         LOG_CLASS,
         PCWSTR(title.as_ptr()),
         WS_OVERLAPPEDWINDOW,
-        (rc.left - 640).max(0),
-        rc.top.max(0),
+        log_x,
+        log_y,
         660,
         440,
         HWND::default(),
@@ -1922,6 +2633,9 @@ unsafe fn run_menu(hwnd: HWND, id: &str) {
         start_script(hwnd, run.script);
         return;
     }
+    managed_action(hwnd, &run, action);
+}
+unsafe fn managed_action(hwnd: HWND, run: &crate::runs::Run, action: i32) {
     if (2..=4).contains(&action) {
         with_state(|s| s.modal = true);
         let prompt = wide(&format!(
@@ -1941,7 +2655,7 @@ unsafe fn run_menu(hwnd: HWND, id: &str) {
         ) == IDYES;
         with_state(|s| s.modal = false);
         if yes {
-            if let Err(e) = crate::runs::stop(id, action == 3, action == 4) {
+            if let Err(e) = crate::runs::stop(&run.id, action == 3, action == 4) {
                 show_message(hwnd, "Script action failed", &e, true);
             }
         }
@@ -1972,6 +2686,12 @@ unsafe fn settings(hwnd: HWND) {
         ("Refresh interval seconds (1–10)", &refresh),
         ("Clear finished logs after minutes (0 = never)", &clear),
         ("Forget stopped services after hours", &forget),
+        ("Global hotkey (Ctrl+Alt+P, etc.)", p.hotkey.as_str()),
+        (
+            "Crash and issue notifications (yes/no)",
+            yn(p.notifications),
+        ),
+        ("Tray icon: grid / plain / count", p.tray_mode.as_str()),
     ];
     let panel = [
         ("Glassy background (yes/no)", yn(p.glass)),
@@ -1989,7 +2709,7 @@ unsafe fn settings(hwnd: HWND) {
         ("Pinned folders in order ( | separated )", &pinned),
         ("Hidden command patterns ( ; separated )", &hidden),
         (
-            "Sort unpinned projects by recent activity (yes/no)",
+            "Sort unpinned projects by last modified (yes/no)",
             yn(p.sort_recent),
         ),
     ];
@@ -2005,7 +2725,7 @@ unsafe fn settings(hwnd: HWND) {
     );
     with_state(|s| s.modal = false);
     if let Some(v) = result {
-        if v.len() != 18 {
+        if v.len() != 21 {
             return;
         }
         let flag = |i: usize| v[i].eq_ignore_ascii_case("yes");
@@ -2014,29 +2734,56 @@ unsafe fn settings(hwnd: HWND) {
                 show_message(hwnd, "Startup settings", &e, true);
             }
         }
+        let changed_hotkey = if v[5].trim() != p.hotkey {
+            let _ = UnregisterHotKey(hwnd, HOTKEY_ID);
+            if install_hotkey(hwnd, v[5].trim()) {
+                Some(v[5].trim().to_owned())
+            } else {
+                let _ = install_hotkey(hwnd, &p.hotkey);
+                show_message(
+                    hwnd,
+                    "Hotkey unavailable",
+                    "Invalid or already registered. Previous hotkey retained.",
+                    true,
+                );
+                None
+            }
+        } else {
+            None
+        };
         let result = with_state(|s| {
+            if let Some(h) = changed_hotkey {
+                s.prefs.hotkey = h;
+            }
+            s.prefs.notifications = flag(6);
+            s.prefs.tray_mode = if ["grid", "plain", "count"].contains(&v[7].trim()) {
+                v[7].trim().to_owned()
+            } else {
+                p.tray_mode.clone()
+            };
+
             s.prefs.stop_on_quit = flag(1);
             s.prefs.refresh_secs = v[2].parse::<u32>().unwrap_or(p.refresh_secs).clamp(1, 10);
             s.prefs.clear_minutes = v[3].parse::<u32>().unwrap_or(p.clear_minutes).min(10080);
             s.prefs.forget_hours = v[4].parse::<u32>().unwrap_or(p.forget_hours).clamp(1, 720);
-            s.prefs.glass = flag(5);
-            s.prefs.compact = flag(6);
-            s.prefs.show_command = flag(7);
-            s.prefs.show_sparkline = flag(8);
-            s.prefs.show_memory = flag(9);
-            s.prefs.show_uptime = flag(10);
-            s.prefs.show_project_icons = flag(11);
-            s.prefs.show_other = flag(12);
-            s.prefs.panel_width = v[13]
+            s.prefs.glass = flag(8);
+            s.prefs.compact = flag(9);
+            s.prefs.show_command = flag(10);
+            s.prefs.show_sparkline = flag(11);
+            s.prefs.show_memory = flag(12);
+            s.prefs.show_uptime = flag(13);
+            s.prefs.show_project_icons = flag(14);
+            s.prefs.show_other = flag(15);
+            s.prefs.panel_width = v[16]
                 .parse::<u32>()
                 .unwrap_or(p.panel_width)
                 .clamp(320, 650);
-            s.prefs.panel_height = v[14]
+            s.prefs.panel_height = v[17]
                 .parse::<u32>()
                 .unwrap_or(p.panel_height)
                 .clamp(240, 900);
             s.prefs.pinned.clear();
-            for path in v[15]
+            for path in v[18]
                 .split('|')
                 .map(str::trim)
                 .filter(|x| !x.is_empty())
@@ -2047,16 +2794,17 @@ unsafe fn settings(hwnd: HWND) {
                     s.prefs.pin(p);
                 }
             }
-            s.prefs.hidden_patterns = v[16]
+            s.prefs.hidden_patterns = v[19]
                 .split(';')
                 .map(str::trim)
                 .filter(|x| !x.is_empty())
                 .take(64)
                 .map(str::to_owned)
                 .collect();
-            s.prefs.sort_recent = flag(17);
+            s.prefs.sort_recent = flag(20);
             s.refresh.store(s.prefs.refresh_secs, Ordering::Release);
             s.retention.store(s.prefs.clear_minutes, Ordering::Release);
+            s.forget.store(s.prefs.forget_hours, Ordering::Release);
             s.renderer = None;
             s.prefs.save()
         });
@@ -2079,6 +2827,17 @@ unsafe fn toggles(hwnd: HWND) {
     let _ = AppendMenuW(menu, MF_STRING, 1, w!("Add a project…"));
     let _ = AppendMenuW(menu, MF_STRING, 3, w!("Settings…"));
     let _ = AppendMenuW(menu, MF_STRING, 4, w!("Clear finished runs"));
+    let _ = AppendMenuW(menu, MF_STRING, 5, w!("Refresh now"));
+    let _ = AppendMenuW(
+        menu,
+        MF_STRING,
+        6,
+        if p.sort_recent {
+            w!("Sort by name")
+        } else {
+            w!("Sort by last modified")
+        },
+    );
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     for (id, label, checked) in [
         (11, "Compact density", p.compact),
@@ -2115,10 +2874,21 @@ unsafe fn toggles(hwnd: HWND) {
             ) == IDYES;
             with_state(|s| s.modal = false);
             if yes {
+                with_state(|s| s.clear_history.store(true, Ordering::Release));
                 if let Err(e) = crate::runs::clear_finished() {
                     show_message(hwnd, "Clear runs", &e, true);
                 }
             }
+        }
+        5 => {
+            with_state(|s| s.refresh_now.store(true, Ordering::Release));
+        }
+        6 => {
+            with_state(|s| {
+                s.prefs.sort_recent = !s.prefs.sort_recent;
+                let _ = s.prefs.save();
+            });
+            let _ = InvalidateRect(hwnd, None, false);
         }
         19 => toggle_startup(hwnd),
         id @ 11..=18 => {
@@ -2175,6 +2945,10 @@ unsafe fn project_menu(hwnd: HWND, index: usize) {
     let _ = AppendMenuW(menu, MF_STRING, 4, w!("Project scripts"));
     let _ = AppendMenuW(menu, MF_STRING, 5, w!("Move pin up"));
     let _ = AppendMenuW(menu, MF_STRING, 6, w!("Move pin down"));
+    let _ = AppendMenuW(menu, MF_STRING, 7, w!("Choose custom project icon…"));
+    let _ = AppendMenuW(menu, MF_STRING, 8, w!("Use automatic project icon"));
+    let _ = AppendMenuW(menu, MF_STRING, 9, w!("Use framework brand icon"));
+    let _ = AppendMenuW(menu, MF_STRING, 10, w!("Hide project icon"));
     match popup(hwnd, menu) {
         1 => {
             with_state(|s| {
@@ -2201,6 +2975,51 @@ unsafe fn project_menu(hwnd: HWND, index: usize) {
                     s.prefs.pinned.swap(k, j);
                     let _ = s.prefs.save();
                 }
+            });
+            let _ = InvalidateRect(hwnd, None, false);
+        }
+        7 => {
+            with_state(|s| s.modal = true);
+            let file = choose_icon(hwnd);
+            with_state(|s| s.modal = false);
+            if let Some(file) = file {
+                with_state(|s| {
+                    s.prefs
+                        .project_icon_modes
+                        .retain(|(p, _)| !same_path(p, &path));
+                    s.prefs
+                        .project_icon_files
+                        .retain(|(p, _)| !same_path(p, &path));
+                    s.prefs.project_icon_files.push((path.clone(), file));
+                    let _ = s.prefs.save();
+                    s.renderer = None;
+                });
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+        }
+        8 => {
+            with_state(|s| {
+                s.prefs
+                    .project_icon_modes
+                    .retain(|(p, _)| !same_path(p, &path));
+                s.prefs
+                    .project_icon_files
+                    .retain(|(p, _)| !same_path(p, &path));
+                let _ = s.prefs.save();
+                s.renderer = None;
+            });
+            let _ = InvalidateRect(hwnd, None, false);
+        }
+        n @ 9..=10 => {
+            with_state(|s| {
+                s.prefs
+                    .project_icon_modes
+                    .retain(|(p, _)| !same_path(p, &path));
+                s.prefs.project_icon_modes.push((
+                    path.clone(),
+                    if n == 9 { "brand".into() } else { "off".into() },
+                ));
+                let _ = s.prefs.save();
             });
             let _ = InvalidateRect(hwnd, None, false);
         }
@@ -2240,6 +3059,15 @@ unsafe fn context(hwnd: HWND, k: Option<Key>) {
         let _ = AppendMenuW(menu, MF_STRING, 7, w!("Copy URL"));
         let _ = AppendMenuW(menu, MF_STRING, 8, w!("Copy PID"));
         let _ = AppendMenuW(menu, MF_STRING, 9, w!("Copy command"));
+        let _ = AppendMenuW(menu, MF_STRING, 14, w!("LAN URL / QR"));
+        if with_state(|st| managed_run(&snap(st), s).is_some()).unwrap_or(false) {
+            let _ = AppendMenuW(menu, MF_STRING, 17, w!("Open managed log"));
+            let _ = AppendMenuW(menu, MF_STRING, 18, w!("Restart managed script"));
+        }
+        let _ = AppendMenuW(menu, MF_STRING, 15, w!("Hide this command"));
+        if s.location.is_some() {
+            let _ = AppendMenuW(menu, MF_STRING, 16, w!("Pin / unpin project"));
+        }
         if s.root.cwd.is_some() {
             let _ = AppendMenuW(menu, MF_STRING, 10, w!("Open folder"));
             let _ = AppendMenuW(menu, MF_STRING, 11, w!("Open in terminal"));
@@ -2296,6 +3124,33 @@ unsafe fn context(hwnd: HWND, k: Option<Key>) {
                 let _ = copy_text(hwnd, &s.root.command);
             }
             10 => action(hwnd, Click::Folder(k)),
+            14 => action(hwnd, Click::Lan(k)),
+            17 => action(hwnd, Click::ManagedLog(k)),
+            18 => action(hwnd, Click::ManagedRestart(k)),
+            15 => {
+                if !s.root.command.is_empty() {
+                    with_state(|state| {
+                        if !state.prefs.hidden_patterns.contains(&s.root.command) {
+                            state.prefs.hidden_patterns.push(s.root.command.clone());
+                            let _ = state.prefs.save();
+                        }
+                    });
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
+            16 => {
+                if let Some(p) = s.location.as_ref().map(|l| l.repo.clone()) {
+                    with_state(|st| {
+                        if st.prefs.is_pinned(&p) {
+                            st.prefs.unpin(&p)
+                        } else {
+                            st.prefs.pin(p)
+                        }
+                        let _ = st.prefs.save();
+                    });
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
             11 => {
                 if let Some(p) = s.root.cwd.as_deref() {
                     terminal(hwnd, p);
@@ -2344,6 +3199,31 @@ unsafe fn action(hwnd: HWND, c: Click) {
             let _ = DestroyWindow(hwnd);
         }
         Click::Menu => toggles(hwnd),
+        Click::ManagedLog(k) | Click::ManagedRestart(k) => {
+            let run = with_state(|s| {
+                let snapshot = snap(s);
+                service(s, k).and_then(|svc| managed_run(&snapshot, &svc).cloned())
+            })
+            .flatten();
+            if let Some(r) = run {
+                if matches!(c, Click::ManagedLog(_)) {
+                    open_log(hwnd, &r.id, &r.script.name);
+                } else {
+                    managed_action(hwnd, &r, 4);
+                }
+            }
+        }
+        Click::SearchClear => {
+            if let Some(edit) = with_state(|s| s.search) {
+                let _ = SetWindowTextW(edit, w!(""));
+                let _ = SetFocus(edit);
+            }
+        }
+        Click::Lan(k) => {
+            if let Some(s) = with_state(|s| service(s, k)).flatten() {
+                show_lan(hwnd, &s);
+            }
+        }
         Click::Add => {
             with_state(|s| s.modal = true);
             if let Some(path) = choose_folder(hwnd) {
@@ -2438,6 +3318,16 @@ unsafe fn action(hwnd: HWND, c: Click) {
             }
         }
         Click::Stop(k) | Click::Force(k) => {
+            let run = with_state(|s| {
+                let snapshot = snap(s);
+                service(s, k).and_then(|svc| managed_run(&snapshot, &svc).cloned())
+            })
+            .flatten();
+            if let Some(run) = run {
+                managed_action(hwnd, &run, if matches!(c, Click::Force(_)) { 3 } else { 2 });
+                return;
+            }
+
             let Some(s) = with_state(|s| service(s, k)).flatten() else {
                 return;
             };
@@ -2468,12 +3358,17 @@ unsafe fn action(hwnd: HWND, c: Click) {
                 let shared = with_state(|x| x.shared.clone()).unwrap();
                 let id = hwnd.0 as usize;
                 {
-                    shared.lock().unwrap_or_else(|e| e.into_inner()).action =
-                        Some("Stopping verified service…".into());
+                    let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    g.action = Some("Stopping verified service…".into());
+                    g.action_at = Some(Instant::now());
                 }
                 thread::spawn(move || {
                     let result = crate::control::stop(s, force).unwrap_or_else(|e| e);
-                    shared.lock().unwrap_or_else(|e| e.into_inner()).action = Some(result);
+                    {
+                        let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+                        g.action = Some(result);
+                        g.action_at = Some(Instant::now());
+                    }
                     let _ =
                         PostMessageW(HWND(id as *mut _), WM_ACTION_RESULT, WPARAM(0), LPARAM(0));
                 });
@@ -2501,6 +3396,36 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             show(hwnd);
             LRESULT(0)
         }
+        WM_HOTKEY => {
+            if w.0 as i32 == HOTKEY_ID {
+                show(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            if w.0 & 0xffff == SEARCH_ID && (w.0 >> 16) & 0xffff == EN_CHANGE as usize {
+                with_state(|s| {
+                    let mut text = [0u16; 257];
+                    let n = GetWindowTextW(s.search, &mut text);
+                    s.query = String::from_utf16_lossy(&text[..n.max(0) as usize]);
+                    s.scroll = 0.;
+                });
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            LRESULT(0)
+        }
+        WM_CTLCOLOREDIT => {
+            let th = theme();
+            let dc = HDC(w.0 as *mut _);
+            let bg = rgbref(th.card);
+            let _ = SetTextColor(dc, rgbref(th.ink));
+            let _ = SetBkColor(dc, bg);
+            with_state(|s| {
+                let h = s.search_brush.get_or_insert_with(|| CreateSolidBrush(bg));
+                LRESULT(h.0 as isize)
+            })
+            .unwrap_or(LRESULT(0))
+        }
         WM_TRAY => {
             match l.0 as u32 {
                 WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
@@ -2512,6 +3437,14 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                     }
                 }
                 WM_RBUTTONUP => context(hwnd, None),
+                NIN_BALLOONUSERCLICK => {
+                    show(hwnd);
+                    if let Some(id) = with_state(|s| s.last_alert.clone()).flatten() {
+                        if let Some(run) = crate::runs::list().iter().find(|r| r.id == id) {
+                            open_log(hwnd, &run.id, &run.script.name);
+                        }
+                    }
+                }
                 _ => {}
             }
             LRESULT(0)
@@ -2527,6 +3460,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
         }
         WM_SIZE => {
             with_state(|s| s.renderer = None);
+            place_search(hwnd);
             let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
         }
@@ -2578,8 +3512,33 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             LRESULT(0)
         }
         WM_SETTINGCHANGE | WM_THEMECHANGED | WM_DWMCOMPOSITIONCHANGED => {
-            with_state(|s| s.renderer = None);
+            with_state(|s| {
+                s.renderer = None;
+                if let Some(h) = s.search_brush.take() {
+                    let _ = DeleteObject(h);
+                }
+            });
             let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let (x, y) = mouse(l, GetDpiForWindow(hwnd).max(96) as f32);
+            let candidate = with_state(|s| {
+                if let Some(Click::Project(i)) = hit(s, x, y) {
+                    s.paths.get(i).filter(|p| s.prefs.is_pinned(p)).cloned()
+                } else {
+                    None
+                }
+            })
+            .flatten();
+            if let Some(p) = candidate {
+                with_state(|s| s.drag_pin = Some((p, y)));
+                let _ = SetCapture(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            with_state(|s| s.drag_pin = None);
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
@@ -2604,6 +3563,28 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
         }
         WM_LBUTTONUP => {
             let (x, y) = mouse(l, GetDpiForWindow(hwnd).max(96) as f32);
+            let drag = with_state(|s| s.drag_pin.take()).flatten();
+            if let Some((from, begin)) = drag {
+                let _ = ReleaseCapture();
+                if (y - begin).abs() > 8. {
+                    with_state(|s| {
+                        if let Some(Click::Project(i)) = hit(s, x, y) {
+                            if let Some(to) = s.paths.get(i) {
+                                if let (Some(a), Some(b)) = (
+                                    s.prefs.pinned.iter().position(|p| same_path(p, &from)),
+                                    s.prefs.pinned.iter().position(|p| same_path(p, to)),
+                                ) {
+                                    let p = s.prefs.pinned.remove(a);
+                                    s.prefs.pinned.insert(b, p);
+                                    let _ = s.prefs.save();
+                                }
+                            }
+                        }
+                    });
+                    let _ = InvalidateRect(hwnd, None, false);
+                    return LRESULT(0);
+                }
+            }
             if let Some(c) = with_state(|s| hit(s, x, y)).flatten() {
                 action(hwnd, c);
             }
@@ -2651,7 +3632,14 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             with_state(|s| {
                 s.running.store(false, Ordering::Release);
                 let _ = Shell_NotifyIconW(NIM_DELETE, &s.icon);
+                if let Some(h) = s.owned_icon.take() {
+                    let _ = DestroyIcon(h);
+                }
+                if let Some(h) = s.search_brush.take() {
+                    let _ = DeleteObject(h);
+                }
             });
+            let _ = UnregisterHotKey(hwnd, HOTKEY_ID);
             PostQuitMessage(0);
             LRESULT(0)
         }
@@ -2672,12 +3660,22 @@ fn worker(
     running: Arc<AtomicBool>,
     refresh: Arc<AtomicU32>,
     retention: Arc<AtomicU32>,
+    forget: Arc<AtomicU32>,
+    refresh_now: Arc<AtomicBool>,
+    clear_history: Arc<AtomicBool>,
+    visible: Arc<AtomicBool>,
     hwnd: usize,
 ) {
     let mut scanner = portbar_windows::Scanner::default();
     let mut prior = BTreeMap::new();
     let mut last = Instant::now();
     let mut history: BTreeMap<Key, VecDeque<f32>> = BTreeMap::new();
+    let mut cpu = portbar_core::issue::CpuTracker::default();
+    let mut previous = BTreeMap::<Key, StoppedService>::new();
+    let mut stopped = Vec::<StoppedService>::new();
+    let mut probes: BTreeMap<SocketAddr, (Key, Instant, bool)> = BTreeMap::new();
+    let mut lan = vec![];
+    let mut lan_checked: Option<Instant> = None;
     while running.load(Ordering::Acquire) {
         let cycle = Instant::now();
         let result = scanner.scan();
@@ -2693,6 +3691,72 @@ fn worker(
                 prior = next;
                 // Match the upstream dev-focused panel while leaving the raw scanner complete.
                 services.retain(portbar_core::is_panel_candidate);
+                let now = Instant::now();
+                let mut current = BTreeMap::new();
+                let mut modified = BTreeMap::new();
+                for s in &services {
+                    let project = s.location.as_ref().map(|l| l.repo.clone());
+                    if let Some(p) = project.as_ref() {
+                        let k = portbar_core::windows_path_key(p);
+                        if modified.len() < 128 && !modified.contains_key(&k) {
+                            let t = std::fs::metadata(p)
+                                .and_then(|m| m.modified())
+                                .ok()
+                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                .map(|t| t.as_secs())
+                                .unwrap_or(0);
+                            modified.insert(k, t);
+                        }
+                    }
+                    let ports = s
+                        .endpoints
+                        .iter()
+                        .filter(|e| e.protocol == "TCP")
+                        .map(|e| e.port)
+                        .take(16)
+                        .collect();
+                    current.insert(
+                        key(s),
+                        StoppedService {
+                            name: s.kind.name.clone(),
+                            project,
+                            ports,
+                            at: now,
+                        },
+                    );
+                }
+                for (key, mut old) in std::mem::take(&mut previous) {
+                    if !current.contains_key(&key) {
+                        old.at = now;
+                        stopped.retain(|p| {
+                            !(p.name == old.name
+                                && p.project == old.project
+                                && p.ports == old.ports)
+                        });
+                        stopped.push(old);
+                    }
+                }
+                stopped.retain(|old| {
+                    !current.values().any(|live| {
+                        old.name == live.name
+                            && old.project == live.project
+                            && old.ports == live.ports
+                    })
+                });
+                previous = current;
+                if clear_history.swap(false, Ordering::AcqRel) {
+                    stopped.clear();
+                }
+                stopped.retain(|s| {
+                    s.at.elapsed()
+                        < Duration::from_secs(
+                            forget.load(Ordering::Acquire).clamp(1, 720) as u64 * 3600,
+                        )
+                });
+                if stopped.len() > 128 {
+                    stopped.drain(0..stopped.len() - 128);
+                }
+
                 let keys = services
                     .iter()
                     .map(key)
@@ -2705,7 +3769,55 @@ fn worker(
                         h.pop_front();
                     }
                 }
+                let high = cpu.step(&services);
+                let mut issue_map = BTreeMap::new();
+                let panel = visible.load(Ordering::Acquire);
+                if panel && lan_checked.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
+                    lan = crate::lan::local_ipv4();
+                    lan_checked = Some(Instant::now());
+                }
+                let mut budget = 2;
+                probes.retain(|_, (_, at, _)| at.elapsed() < Duration::from_secs(120));
+                for service in &services {
+                    let k = key(service);
+                    let mut issue = portbar_core::issue::Issue {
+                        detached: service.detached,
+                        high_cpu: high.contains(&k),
+                        not_responding: false,
+                    };
+                    for addr in portbar_core::issue::probe_targets(service) {
+                        if panel
+                            && budget > 0
+                            && probes
+                                .get(&addr)
+                                .is_none_or(|(_, at, _)| at.elapsed() >= Duration::from_secs(60))
+                        {
+                            let valid = portbar_core::issue::responds(addr);
+                            probes.insert(addr, (k, Instant::now(), valid));
+                            budget -= 1;
+                        }
+                        if probes
+                            .get(&addr)
+                            .is_some_and(|(owner, _, ok)| *owner == k && !*ok)
+                        {
+                            issue.not_responding = true;
+                        }
+                    }
+                    if issue.any() {
+                        issue_map.insert(k, issue);
+                    }
+                }
                 let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+                g.stopped = Arc::new(stopped.clone());
+                g.modified = Arc::new(modified);
+                g.issues = Arc::new(issue_map);
+                g.lan = Arc::new(lan.clone());
+                if g.action_at
+                    .is_some_and(|t| t.elapsed() > Duration::from_secs(8))
+                {
+                    g.action = None;
+                    g.action_at = None;
+                }
                 g.services = Arc::new(services);
                 g.history = Arc::new(history.clone());
                 g.error = None;
@@ -2730,6 +3842,7 @@ fn worker(
             let _ = PostMessageW(HWND(hwnd as *mut _), WM_UPDATE, WPARAM(0), LPARAM(0));
         }
         while running.load(Ordering::Acquire)
+            && !refresh_now.swap(false, Ordering::AcqRel)
             && cycle.elapsed()
                 < Duration::from_secs(refresh.load(Ordering::Acquire).clamp(1, 10) as u64)
         {
@@ -2834,9 +3947,38 @@ pub fn run(qa: bool, startup: bool) -> Result<(), String> {
         }
         let shared = Arc::new(Mutex::new(Snapshot::default()));
         let running = Arc::new(AtomicBool::new(true));
+        let panel_visible = Arc::new(AtomicBool::new(false));
+        let search = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("EDIT"),
+            w!(""),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+            40,
+            49,
+            360,
+            21,
+            hwnd,
+            HMENU(SEARCH_ID as *mut _),
+            inst,
+            None,
+        )
+        .map_err(|e| e.to_string())?;
+        let _ = SendMessageW(search, EM_SETLIMITTEXT, WPARAM(256), LPARAM(0));
+        let cue = wide("Search port, project or command…");
+        let _ = SendMessageW(
+            search,
+            EM_SETCUEBANNER,
+            WPARAM(1),
+            LPARAM(cue.as_ptr() as isize),
+        );
+        let font = GetStockObject(DEFAULT_GUI_FONT);
+        let _ = SendMessageW(search, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
         let prefs = crate::prefs::Prefs::load();
         let refresh = Arc::new(AtomicU32::new(prefs.refresh_secs.clamp(1, 10)));
         let retention = Arc::new(AtomicU32::new(prefs.clear_minutes));
+        let forget = Arc::new(AtomicU32::new(prefs.forget_hours));
+        let refresh_now = Arc::new(AtomicBool::new(false));
+        let clear_history = Arc::new(AtomicBool::new(false));
         STATE.with(|slot| {
             *slot.borrow_mut() = Some(State {
                 prefs,
@@ -2844,26 +3986,55 @@ pub fn run(qa: bool, startup: bool) -> Result<(), String> {
                 run_ids: Vec::new(),
                 favorite_scripts: Vec::new(),
                 qa,
+                search,
+                query: String::new(),
+                search_brush: None,
+                panel_visible: panel_visible.clone(),
+                notified_runs: Default::default(),
+                notified_services: Default::default(),
+                notifications_ready: false,
+                last_alert: None,
                 full_cmd: None,
                 content_bottom: 0.,
                 shared: shared.clone(),
                 running: running.clone(),
                 refresh: refresh.clone(),
                 retention: retention.clone(),
+                forget: forget.clone(),
+                refresh_now: refresh_now.clone(),
+                clear_history: clear_history.clone(),
                 renderer: None,
                 detail: None,
                 scroll: 0.,
                 limit: 0.,
                 hits: Vec::new(),
                 hover: None,
+                drag_pin: None,
                 icon: nid,
+                default_icon: icon,
+                owned_icon: None,
+                icon_key: None,
                 taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
                 opened: false,
                 modal: false,
             })
         });
+        let hotkey = with_state(|s| s.prefs.hotkey.clone()).unwrap_or_default();
+        let _ = install_hotkey(hwnd, &hotkey);
         let id = hwnd.0 as usize;
-        let task = thread::spawn(move || worker(shared, running, refresh, retention, id));
+        let task = thread::spawn(move || {
+            worker(
+                shared,
+                running,
+                refresh,
+                retention,
+                forget,
+                refresh_now,
+                clear_history,
+                panel_visible,
+                id,
+            )
+        });
         // Ordinary launches stay hidden in the notification area. QA is explicit.
         if qa {
             show(hwnd);
@@ -2873,6 +4044,18 @@ pub fn run(qa: bool, startup: bool) -> Result<(), String> {
             let got = GetMessageW(&mut m, HWND::default(), 0, 0).0;
             if got <= 0 {
                 break;
+            }
+            if m.message == WM_KEYDOWN && (m.hwnd == hwnd || m.hwnd == search) {
+                if m.wParam.0 == 27 {
+                    hide(hwnd);
+                    continue;
+                }
+                if m.wParam.0 == 70
+                    && windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x11) < 0
+                {
+                    let _ = SetFocus(search);
+                    continue;
+                }
             }
             let _ = TranslateMessage(&m);
             DispatchMessageW(&m);

@@ -77,8 +77,8 @@ fn main() {
             r#"
 1 ICON "{icon_path}"
 1 VERSIONINFO
- FILEVERSION 0,3,2,0
- PRODUCTVERSION 0,3,2,0
+ FILEVERSION 0,4,0,0
+ PRODUCTVERSION 0,4,0,0
  FILEOS 0x40004
  FILETYPE 0x1
 BEGIN
@@ -88,7 +88,7 @@ BEGIN
   BEGIN
    VALUE "FileDescription", "Portbar for Windows\0"
    VALUE "ProductName", "Portbar\0"
-   VALUE "FileVersion", "0.3.2\0"
+   VALUE "FileVersion", "0.4.0\0"
    VALUE "OriginalFilename", "portbar.exe\0"
   END
  END

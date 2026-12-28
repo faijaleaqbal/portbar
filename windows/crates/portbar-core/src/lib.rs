@@ -1,3 +1,4 @@
+pub mod issue;
 pub mod scripts;
 
 /// Normalize Win32 and extended-length paths for UI identity without filesystem access.

@@ -22,6 +22,11 @@ pub struct Prefs {
     pub refresh_secs: u32,
     pub clear_minutes: u32,
     pub forget_hours: u32,
+    pub hotkey: String,
+    pub notifications: bool,
+    pub tray_mode: String,
+    pub project_icon_files: Vec<(PathBuf, PathBuf)>,
+    pub project_icon_modes: Vec<(PathBuf, String)>,
 }
 impl Default for Prefs {
     fn default() -> Self {
@@ -45,6 +50,11 @@ impl Default for Prefs {
             refresh_secs: 2,
             clear_minutes: 0,
             forget_hours: 24,
+            hotkey: "Ctrl+Alt+P".into(),
+            notifications: true,
+            tray_mode: "grid".into(),
+            project_icon_files: vec![],
+            project_icon_modes: vec![],
         }
     }
 }

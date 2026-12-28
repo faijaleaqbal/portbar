@@ -80,11 +80,12 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "portbar"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "embed-resource",
  "portbar-core",
  "portbar-windows",
+ "qrcode",
  "serde",
  "serde_json",
  "windows",
@@ -92,7 +93,7 @@ dependencies = [
 
 [[package]]
 name = "portbar-core"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -100,7 +101,7 @@ dependencies = [
 
 [[package]]
 name = "portbar-windows"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "portbar-core",
  "windows",
@@ -114,6 +115,12 @@ checksum = "00f528c9ee4b908f08eb962dc889d0131b4f10de6eecd9e83c18fbaee1bef229"
 dependencies = [
  "unicode-ident",
 ]
+
+[[package]]
+name = "qrcode"
+version = "0.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d68782463e408eb1e668cf6152704bd856c78c5b6417adaee3203d8f4c1fc9ec"
 
 [[package]]
 name = "quote"

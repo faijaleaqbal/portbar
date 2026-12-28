@@ -6,13 +6,19 @@ mod control;
 #[cfg(windows)]
 mod forms;
 #[cfg(windows)]
+mod lan;
+#[cfg(windows)]
 mod prefs;
+#[cfg(windows)]
+mod project_icons;
 #[cfg(windows)]
 mod runs;
 #[cfg(windows)]
 mod startup;
 #[cfg(windows)]
 mod tray;
+#[cfg(windows)]
+mod tray_icon;
 #[cfg(not(windows))]
 fn main() {
     eprintln!("Portbar scanner runs on Windows x64.");

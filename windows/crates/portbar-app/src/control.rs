@@ -25,6 +25,7 @@ pub fn allowed(s: &Service) -> bool {
     s.root.pid != std::process::id()
         && s.root.start_100ns.is_some()
         && s.root.accessible
+        && s.root.owner.is_some()
         && (s.kind.specific
             || matches!(
                 s.kind.id.as_str(),
@@ -46,6 +47,11 @@ pub fn stop(selected: Service, force: bool) -> Result<String, String> {
     }
     let mut scanner = portbar_windows::Scanner::default();
     let all = scanner.scan()?;
+    let own_user = all
+        .iter()
+        .find(|p| p.pid == std::process::id())
+        .and_then(|p| p.owner.clone())
+        .ok_or("Cannot verify current Windows user; no process stopped.")?;
     let fresh = fold(all.clone(), &BTreeMap::new(), 2.0);
     let target = fresh
         .iter()
@@ -53,7 +59,13 @@ pub fn stop(selected: Service, force: bool) -> Result<String, String> {
             s.root.pid == selected.root.pid && s.root.start_100ns == selected.root.start_100ns
         })
         .ok_or("Selected service exited or was replaced.")?;
-    if !allowed(target) {
+    if !allowed(target)
+        || !target
+            .root
+            .owner
+            .as_ref()
+            .is_some_and(|owner| owner.eq_ignore_ascii_case(&own_user))
+    {
         return Err("Service identity or ownership changed.".into());
     }
     let map: BTreeMap<_, _> = all.iter().map(|p| (p.pid, p)).collect();
@@ -62,7 +74,13 @@ pub fn stop(selected: Service, force: bool) -> Result<String, String> {
         .iter()
         .filter_map(|pid| {
             let p = map.get(pid)?;
-            if !p.accessible || p.pid == std::process::id() {
+            if !p.accessible
+                || p.pid == std::process::id()
+                || !p
+                    .owner
+                    .as_ref()
+                    .is_some_and(|owner| owner.eq_ignore_ascii_case(&own_user))
+            {
                 return None;
             };
             Some((*pid, p.start_100ns?))
