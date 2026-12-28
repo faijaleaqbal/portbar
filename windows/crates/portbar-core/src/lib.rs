@@ -529,6 +529,56 @@ pub fn fold(
     });
     out
 }
+/// The native panel lists development services, not every OS networking process.
+/// The raw diagnostic dump still retains all endpoints and inaccessible processes.
+pub fn is_panel_candidate(s: &Service) -> bool {
+    if s.kind.specific || s.location.is_some() {
+        return true;
+    }
+    if !s.endpoints.iter().any(|p| p.protocol == "TCP") {
+        return false;
+    }
+    if matches!(
+        s.kind.id.as_str(),
+        "node" | "python" | "bun" | "deno" | "ruby" | "php"
+    ) {
+        return true;
+    }
+    let name = base(&s.root.name);
+    if matches!(
+        name.as_str(),
+        "system"
+            | "svchost"
+            | "lsass"
+            | "wininit"
+            | "winlogon"
+            | "services"
+            | "spoolsv"
+            | "sshd"
+            | "steam"
+            | "steamwebhelper"
+            | "brave"
+            | "chrome"
+            | "msedge"
+            | "discord"
+            | "chatgpt"
+            | "codex"
+            | "prism"
+            | "simpmusic"
+            | "tailscaled"
+            | "explorer"
+            | "argus"
+            | "arke"
+    ) {
+        return false;
+    }
+    let exe = s.root.executable.replace('/', "\\").to_ascii_lowercase();
+    !exe.contains(r"\windows\")
+        && !exe.contains(r"\program files\")
+        && !exe.contains(r"\program files (x86)\")
+        && !exe.contains(r"\appdata\local\programs\")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -642,6 +692,28 @@ mod tests {
             classify(&p(1, 0, "dotnet.exe", &["dotnet", "watch"])).id,
             "aspnet"
         );
+    }
+    #[test]
+    fn dev_panel_excludes_os_but_keeps_real_dev_servers_and_other() {
+        let mut all = vec![
+            p(1, 0, "svchost.exe", &["svchost"]),
+            p(2, 0, "steam.exe", &["steam"]),
+            p(3, 0, "node.exe", &["node", "server.js"]),
+            p(4, 0, "custom-dev.exe", &["custom-dev"]),
+        ];
+        for (i, proc) in all.iter_mut().enumerate() {
+            proc.endpoints.push(Endpoint {
+                protocol: "TCP".into(),
+                address: "127.0.0.1".into(),
+                port: 4000 + i as u16,
+            });
+        }
+        let all = fold(all, &BTreeMap::new(), 2.0);
+        assert_eq!(all.len(), 4);
+        let panel: Vec<_> = all.iter().filter(|s| is_panel_candidate(s)).collect();
+        assert_eq!(panel.len(), 2);
+        assert!(panel.iter().any(|s| s.root.pid == 3));
+        assert!(panel.iter().any(|s| s.root.pid == 4));
     }
     #[test]
     fn git_worktree() {

@@ -327,6 +327,14 @@ fn snap(s: &State) -> Snapshot {
 fn service(s: &State, k: Key) -> Option<Service> {
     snap(s).services.iter().find(|x| key(x) == k).cloned()
 }
+fn pretty_path(p: &std::path::Path) -> String {
+    let path = p.display().to_string();
+    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else {
+        path.strip_prefix(r"\\?\").unwrap_or(&path).to_owned()
+    }
+}
 fn start_utc(st: Option<u64>) -> String {
     if let Some(t) = st {
         let f = FILETIME {
@@ -897,7 +905,7 @@ unsafe fn paint(hwnd: HWND, state: &mut State) -> windows::core::Result<()> {
                             .root
                             .cwd
                             .as_ref()
-                            .map(|p| p.display().to_string())
+                            .map(|p| pretty_path(p))
                             .unwrap_or_else(|| "Unavailable".into()),
                     ),
                     ("Started by", launched),
@@ -933,7 +941,7 @@ unsafe fn paint(hwnd: HWND, state: &mut State) -> windows::core::Result<()> {
                         service
                             .location
                             .as_ref()
-                            .map(|l| l.repo.display().to_string())
+                            .map(|l| pretty_path(&l.repo))
                             .unwrap_or_else(|| "Other".into()),
                     ),
                     (
@@ -941,7 +949,7 @@ unsafe fn paint(hwnd: HWND, state: &mut State) -> windows::core::Result<()> {
                         service
                             .location
                             .as_ref()
-                            .map(|l| l.worktree.display().to_string())
+                            .map(|l| pretty_path(&l.worktree))
                             .unwrap_or_else(|| "—".into()),
                     ),
                     (
@@ -1768,9 +1776,8 @@ fn worker(shared: Arc<Mutex<Snapshot>>, running: Arc<AtomicBool>, hwnd: usize) {
                     .collect();
                 let mut services = fold(all, &prior, elapsed);
                 prior = next;
-                // Present actual dev services, and TCP listeners without a known project as Other.
-                services
-                    .retain(|s| s.kind.specific || s.endpoints.iter().any(|p| p.protocol == "TCP"));
+                // Match the upstream dev-focused panel while leaving the raw scanner complete.
+                services.retain(portbar_core::is_panel_candidate);
                 let keys = services
                     .iter()
                     .map(key)
