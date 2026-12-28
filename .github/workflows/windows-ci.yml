@@ -22,8 +22,14 @@ jobs:
       - run: cargo test --workspace --locked
       - run: cargo build --release --locked
       - name: Native scanner smoke test
-        run: .\target\release\portbar.exe --self-test
+        shell: pwsh
+        run: |
+          $exe = Resolve-Path .\target\release\portbar.exe
+          $process = Start-Process -FilePath $exe -ArgumentList "--self-test" -Wait -PassThru -NoNewWindow -RedirectStandardOutput selftest.out -RedirectStandardError selftest.err
+          Get-Content selftest.out, selftest.err
+          if ($process.ExitCode -ne 0) { throw "Scanner self-test failed: $($process.ExitCode)" }
+          if ((Get-Item $exe).VersionInfo.ProductName -ne "Portbar") { throw "Missing embedded product resource" }
       - uses: actions/upload-artifact@v4
         with:
-          name: portbar-windows-x64-phase0
+          name: portbar-windows-x64-phase1
           path: windows/target/release/portbar.exe

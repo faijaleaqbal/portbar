@@ -1,3 +1,8 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+#[cfg(windows)]
+mod control;
+#[cfg(windows)]
+mod tray;
 #[cfg(not(windows))]
 fn main() {
     eprintln!("Portbar scanner runs on Windows x64.");
@@ -10,6 +15,13 @@ fn main() {
         time::{Duration, Instant},
     };
     let args: Vec<_> = std::env::args().collect();
+    if !args.iter().any(|a| a == "--dump" || a == "--self-test") {
+        if let Err(e) = tray::run() {
+            tray::error_box(&format!("Portbar could not start: {e}"));
+        }
+        return;
+    }
+    tray::attach_if_needed();
     if args.iter().any(|a| a == "--self-test") {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind test TCP");
         let port = listener.local_addr().unwrap().port();

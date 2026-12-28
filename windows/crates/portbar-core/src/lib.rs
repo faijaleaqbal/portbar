@@ -375,7 +375,7 @@ pub fn git_location(cwd: &Path) -> Option<GitLocation> {
     }
     None
 }
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Service {
     pub root: Process,
     pub kind: Kind,
@@ -520,6 +520,9 @@ pub fn fold(
             s.location
                 .as_ref()
                 .map(|l| l.repo.to_string_lossy().to_lowercase()),
+            s.location
+                .as_ref()
+                .map(|l| l.worktree.to_string_lossy().to_lowercase()),
             s.endpoints.first().map(|e| e.port),
             s.root.pid,
         )
@@ -627,6 +630,18 @@ mod tests {
         assert!(services
             .iter()
             .any(|s| s.root.pid == 12 && s.kind.id == "python"));
+    }
+    #[test]
+    fn windows_framework_labels() {
+        assert_eq!(classify(&p(1, 0, "wslhost.exe", &["wslhost"])).id, "wsl");
+        assert_eq!(
+            classify(&p(1, 0, "com.docker.backend.exe", &["com.docker.backend"])).id,
+            "docker"
+        );
+        assert_eq!(
+            classify(&p(1, 0, "dotnet.exe", &["dotnet", "watch"])).id,
+            "aspnet"
+        );
     }
     #[test]
     fn git_worktree() {

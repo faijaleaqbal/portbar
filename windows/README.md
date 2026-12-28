@@ -1,11 +1,15 @@
 # Portbar for Windows
-Native, read-only Windows development-server scanner. A Rust reimplementation inspired by [portbar](https://github.com/faijaleaqbal/portbar), original upstream by Matyáš Černý (MIT, licence retained).
 
-**Phase 0 only.** Not yet the tray app. Build via GitHub Actions Windows CI or Rust stable on x64 Windows:
+Native Rust Win32/Direct2D development service monitor, inspired by [portbar](https://github.com/faijaleaqbal/portbar). Original upstream by Matyáš Černý (MIT, licence retained).
+
+## Phase 1 preview (0.2.0)
+Run `portbar.exe` normally to open the native panel and register the four-dot notification-area icon. Closing the panel or pressing Escape hides it; the scanner continues refreshing every 2 seconds. Click the tray icon to reopen, or right-click it to quit. A second launch opens the existing panel. Click a service to open its local HTTP URL, click the arrow for details, right-click for available commands. Stop and Force stop always ask before acting and revalidate PID, creation time, and ownership. Unmanaged console services cannot safely receive a broadcast Ctrl-C; Stop sends WM_CLOSE to their own windows when available, waits 3 seconds, then terminates remaining verified members.
+
+Build on x64 Windows with Rust stable:
 ```powershell
 cargo test --workspace --locked
 cargo build --release --locked
-.\target\release\portbar.exe --self-test
-.\target\release\portbar.exe --dump
+Start-Process .\target\release\portbar.exe
 ```
-The dump is local, contains process command lines and paths; do not publish it without reviewing for secrets. Access denied and non-current-user processes remain in Other; no elevation, environment reads, process modification or network traffic. CWD and command line are best-effort bounded native/WOW64 process parameter reads; an invalid layout yields no CWD instead of inventing one. UI, scripts, resource gates and release phases remain pending.
+
+The CLI flags `--self-test` and `--dump` still run the native scanner. A dump contains local process command lines and paths; do not publish it without reviewing secrets. No license prompts, telemetry, installs or elevation are needed; Windows may show an unsigned executable warning. This is not a signed production release. Projects/scripts, settings, auto-update, advanced issue tracking and remaining parity features are pending later phases.
