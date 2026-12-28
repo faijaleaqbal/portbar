@@ -29,6 +29,13 @@ jobs:
           Get-Content selftest.out, selftest.err
           if ($process.ExitCode -ne 0) { throw "Scanner self-test failed: $($process.ExitCode)" }
           if ((Get-Item $exe).VersionInfo.ProductName -ne "Portbar") { throw "Missing embedded product resource" }
+      - name: Managed script end-to-end smoke
+        shell: pwsh
+        run: |
+          $exe = Resolve-Path .\target\release\portbar.exe
+          $process = Start-Process -FilePath $exe -ArgumentList "--managed-self-test" -Wait -PassThru -NoNewWindow -RedirectStandardOutput managed.out -RedirectStandardError managed.err
+          Get-Content managed.out, managed.err
+          if ($process.ExitCode -ne 0) { throw "Managed script self-test failed" }
       - uses: actions/upload-artifact@v4
         with:
           name: portbar-windows-x64-phase1

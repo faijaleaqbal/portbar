@@ -132,15 +132,23 @@ pub unsafe fn prompt_tabbed(
     let mut rc = windows::Win32::Foundation::RECT::default();
     let _ = GetWindowRect(owner, &mut rc);
     let width = 540;
-    let height = (max_fields as i32 * 58 + 100 + tab_height).min(830);
+    let height = (max_fields as i32 * 52 + 100 + tab_height).min(770);
+    let monitor = MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST);
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if GetMonitorInfoW(monitor, &mut mi).as_bool() {
+        rc = mi.rcWork;
+    }
     let title = wide(title);
     let hwnd = CreateWindowExW(
         WS_EX_DLGMODALFRAME,
         CLASS,
         PCWSTR(title.as_ptr()),
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
-        ((rc.left + rc.right - width) / 2).max(0),
-        ((rc.top + rc.bottom - height) / 2).max(0),
+        ((rc.left + rc.right - width) / 2).max(rc.left),
+        ((rc.top + rc.bottom - height) / 2).max(rc.top),
         width,
         height,
         owner,
@@ -198,7 +206,7 @@ pub unsafe fn prompt_tabbed(
     for (page, (_, fields)) in groups.iter().enumerate() {
         let mut controls = vec![];
         for (i, (label, value)) in fields.iter().enumerate() {
-            let y = 12 + tab_height + i as i32 * 58;
+            let y = 12 + tab_height + i as i32 * 52;
             let checkbox = label.contains("(yes/no)");
             let id = 101 + edits.len();
             if checkbox {
@@ -257,7 +265,7 @@ pub unsafe fn prompt_tabbed(
         }
         pages.push(controls);
     }
-    let y = max_fields as i32 * 58 + 16 + tab_height;
+    let y = max_fields as i32 * 52 + 16 + tab_height;
     mk(
         w!("BUTTON"),
         "OK",

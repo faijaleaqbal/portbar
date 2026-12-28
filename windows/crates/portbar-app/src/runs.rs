@@ -199,7 +199,7 @@ fn refreshed_path() -> String {
     if let Some(path) = std::env::var_os("PATH") {
         paths.push(path.to_string_lossy().into_owned());
     }
-    paths.join(";")
+    paths.join(";").replace('\0', "")
 }
 pub fn start(script: Script) -> Result<String, String> {
     if !script.cwd.is_dir() {
@@ -245,6 +245,10 @@ pub fn start(script: Script) -> Result<String, String> {
         Err(e) => {
             r.status = "failed".into();
             r.ended = Some(now());
+            let _ = atomic(
+                &folder.join("output.log"),
+                format!("Launch error: {e}\n").as_bytes(),
+            );
             let _ = save(&r);
             Err(e.to_string())
         }
@@ -666,10 +670,96 @@ mod tests {
     }
     #[test]
     fn quoting_paths_and_names() {
+        assert!(!refreshed_path().contains('\0'));
+        let mut cmd = Command::new("cmd.exe");
+        cmd.args(["/D", "/C", "exit /b 0"])
+            .env("PATH", refreshed_path());
+        assert!(cmd.status().expect("refreshed PATH is valid").success());
         assert_eq!(
             quote(r"C:\Program Files\Portbar"),
             r#""C:\Program Files\Portbar""#
         );
         assert!(!good_id("../x"));
     }
+}
+
+/// Exercise the shipped EXE's supervisor protocol end-to-end in a disposable directory.
+pub fn self_test() -> Result<(), String> {
+    let fixture =
+        std::env::temp_dir().join(format!("portbar-selftest-{}-{}", std::process::id(), now()));
+    std::fs::create_dir(&fixture).map_err(|e| e.to_string())?;
+    std::env::set_var("LOCALAPPDATA", &fixture);
+    let cwd = fixture.clone();
+    fn wait_run(id: &str, condition: impl Fn(&Run) -> bool) -> Result<Run, String> {
+        let at = Instant::now();
+        while at.elapsed() < Duration::from_secs(20) {
+            if let Some(r) = load(id) {
+                if condition(&r) {
+                    return Ok(r);
+                }
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        Err(format!("Managed run condition timed out: {:?}", load(id)))
+    }
+    let test = (|| {
+        let script = Script {
+            name: "managed-qa".into(),
+            cwd: cwd.clone(),
+            command: "echo PORTBAR_SUPERVISOR_READY & ping -n 60 127.0.0.1 >nul".into(),
+            kind: ScriptKind::Cmd,
+            stop: Some("exit 7".into()),
+        };
+        let id = start(script)?;
+        let running = wait_run(&id, |r| {
+            r.status == "running" && log(&r.id).contains("PORTBAR_SUPERVISOR_READY")
+        })?;
+        assert!(valid_helper(&running));
+        stop(&id, false, false)?;
+        wait_run(&id, |r| {
+            r.status == "running" && log(&r.id).contains("Stop command failed")
+        })?;
+        stop(&id, true, false)?;
+        let stopped = wait_run(&id, |r| r.status == "stopped")?;
+        assert!(stopped.ended.is_some());
+        let crash = start(Script {
+            name: "crash-qa".into(),
+            cwd: cwd.clone(),
+            command: "echo PORTBAR_CRASH_TEST & exit /b 7".into(),
+            kind: ScriptKind::Cmd,
+            stop: None,
+        })?;
+        let crash = wait_run(&crash, |r| r.status == "crashed")?;
+        assert_eq!(crash.exit, Some(7));
+        assert!(log(&crash.id).contains("PORTBAR_CRASH_TEST"));
+        thread::sleep(Duration::from_millis(10));
+        let restart = start(Script {
+            name: "restart-qa".into(),
+            cwd: cwd.clone(),
+            command: "echo PORTBAR_RESTART_TEST & ping -n 60 127.0.0.1 >nul".into(),
+            kind: ScriptKind::Cmd,
+            stop: None,
+        })?;
+        let first = wait_run(&restart, |r| r.status == "running")?;
+        stop(&restart, false, true)?;
+        wait_run(&restart, |r| {
+            r.status == "running"
+                && r.child_pid != first.child_pid
+                && log(&r.id).contains("Restarting")
+        })?;
+        stop(&restart, true, false)?;
+        wait_run(&restart, |r| r.status == "stopped")?;
+        println!("PASS supervisor launch / bounded log / stop failure / force stop / crash exit / restart");
+        Ok(())
+    })();
+    // On a failed test request force-stop of any surviving test runs; never touch user history.
+    for r in list().into_iter().filter(|r| r.active()) {
+        let _ = stop(&r.id, true, false);
+        let _ = wait_run(&r.id, |r| !r.active());
+    }
+    let _ = clear_finished();
+    let _ = std::fs::remove_dir(fixture.join("Portbar").join("runs"));
+    let _ = std::fs::remove_dir(fixture.join("Portbar"));
+    let _ = std::fs::remove_dir(fixture);
+    test
 }

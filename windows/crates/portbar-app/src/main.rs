@@ -25,6 +25,14 @@ fn main() {
         time::{Duration, Instant},
     };
     let args: Vec<_> = std::env::args().collect();
+    if args.iter().any(|a| a == "--managed-self-test") {
+        tray::attach_if_needed();
+        if let Err(e) = runs::self_test() {
+            eprintln!("Managed self-test failed: {e}");
+            std::process::exit(2);
+        }
+        return;
+    }
     if let Some(id) = args
         .windows(2)
         .find(|a| a[0] == "--managed-run")
