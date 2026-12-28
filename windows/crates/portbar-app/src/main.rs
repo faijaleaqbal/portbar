@@ -4,7 +4,11 @@ mod brands_data;
 #[cfg(windows)]
 mod control;
 #[cfg(windows)]
+mod forms;
+#[cfg(windows)]
 mod prefs;
+#[cfg(windows)]
+mod runs;
 #[cfg(windows)]
 mod startup;
 #[cfg(windows)]
@@ -21,6 +25,16 @@ fn main() {
         time::{Duration, Instant},
     };
     let args: Vec<_> = std::env::args().collect();
+    if let Some(id) = args
+        .windows(2)
+        .find(|a| a[0] == "--managed-run")
+        .map(|a| &a[1])
+    {
+        if runs::supervise(id).is_err() {
+            std::process::exit(2);
+        }
+        return;
+    }
     if !args.iter().any(|a| a == "--dump" || a == "--self-test") {
         if let Err(e) = tray::run(
             args.iter().any(|a| a == "--qa-panel"),

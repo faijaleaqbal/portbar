@@ -12,6 +12,16 @@ pub struct Prefs {
     pub show_project_icons: bool,
     pub show_other: bool,
     pub pinned: Vec<PathBuf>,
+    pub custom_scripts: Vec<portbar_core::scripts::Script>,
+    pub starred: Vec<(PathBuf, String)>,
+    pub stop_on_quit: bool,
+    pub hidden_patterns: Vec<String>,
+    pub sort_recent: bool,
+    pub panel_width: u32,
+    pub panel_height: u32,
+    pub refresh_secs: u32,
+    pub clear_minutes: u32,
+    pub forget_hours: u32,
 }
 impl Default for Prefs {
     fn default() -> Self {
@@ -25,6 +35,16 @@ impl Default for Prefs {
             show_project_icons: true,
             show_other: true,
             pinned: vec![],
+            custom_scripts: vec![],
+            starred: vec![],
+            stop_on_quit: false,
+            hidden_patterns: vec![],
+            sort_recent: false,
+            panel_width: 440,
+            panel_height: 600,
+            refresh_secs: 2,
+            clear_minutes: 0,
+            forget_hours: 24,
         }
     }
 }
@@ -58,7 +78,7 @@ impl Prefs {
         std::fs::create_dir_all(p.parent().ok_or("Invalid settings location")?)
             .map_err(|e| e.to_string())?;
         let data = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(&p, data).map_err(|e| e.to_string())
+        crate::runs::atomic(&p, &data)
     }
     pub fn is_pinned(&self, path: &Path) -> bool {
         self.pinned.iter().any(|p| equal(p, path))

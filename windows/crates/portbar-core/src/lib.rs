@@ -1,3 +1,4 @@
+pub mod scripts;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},

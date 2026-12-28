@@ -6,7 +6,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     mem::size_of,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         Arc, Mutex,
     },
     thread,
@@ -94,6 +94,7 @@ fn truncate(s: &str, n: usize) -> String {
 #[derive(Clone, Default)]
 struct Snapshot {
     services: Arc<Vec<Service>>,
+    runs: Arc<Vec<crate::runs::Run>>,
     history: Arc<BTreeMap<Key, VecDeque<f32>>>,
     error: Option<String>,
     action: Option<String>,
@@ -361,6 +362,9 @@ enum Click {
     Menu,
     Add,
     Project(usize),
+    Play(usize),
+    RunMenu(usize),
+    Favorite(usize, usize),
     Command(Key),
     CopyUrl(Key),
     Folder(Key),
@@ -381,11 +385,15 @@ impl Hit {
 struct State {
     prefs: crate::prefs::Prefs,
     paths: Vec<std::path::PathBuf>,
+    run_ids: Vec<String>,
+    favorite_scripts: Vec<portbar_core::scripts::Script>,
     qa: bool,
     full_cmd: Option<Key>,
     content_bottom: f32,
     shared: Arc<Mutex<Snapshot>>,
     running: Arc<AtomicBool>,
+    refresh: Arc<AtomicU32>,
+    retention: Arc<AtomicU32>,
     renderer: Option<Renderer>,
     detail: Option<Key>,
     scroll: f32,
@@ -544,11 +552,17 @@ unsafe fn paint(hwnd: HWND, state: &mut State) -> windows::core::Result<()> {
     let r = state.renderer.as_ref().unwrap();
     let th = theme();
     let (w, h) = (r.width, r.height);
-    let services: Vec<_> = snapshot
-        .services
-        .iter()
-        .filter(|s| state.prefs.show_other || s.location.is_some())
-        .collect();
+    let services: Vec<_> =
+        snapshot
+            .services
+            .iter()
+            .filter(|s| state.prefs.show_other || s.location.is_some())
+            .filter(|s| {
+                !state.prefs.hidden_patterns.iter().any(|p| {
+                    !p.is_empty() && s.root.command.to_lowercase().contains(&p.to_lowercase())
+                })
+            })
+            .collect();
     let count = services.len();
     let ports = services
         .iter()
@@ -567,6 +581,8 @@ unsafe fn paint(hwnd: HWND, state: &mut State) -> windows::core::Result<()> {
     state.content_bottom = footer;
     state.hits.clear();
     state.paths.clear();
+    state.run_ids.clear();
+    state.favorite_scripts.clear();
     r.target.BeginDraw();
     let mut base = color(th.bg);
     if r.glass {
@@ -653,8 +669,29 @@ unsafe fn paint(hwnd: HWND, state: &mut State) -> windows::core::Result<()> {
             .unwrap_or_else(|| "~other".into());
         projects.entry(k).or_insert((path, vec![])).1.push(s);
     }
+    let cutoff = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let visible_runs = snapshot
+        .runs
+        .iter()
+        .filter(|r| {
+            r.active()
+                || !r.ended.is_some_and(|end| {
+                    cutoff.saturating_sub(end)
+                        > state.prefs.forget_hours.clamp(1, 720) as u64 * 3600000
+                })
+        })
+        .collect::<Vec<_>>();
+    for run in &visible_runs {
+        let p = &run.script.cwd;
+        projects
+            .entry(p.to_string_lossy().to_lowercase())
+            .or_insert((Some(p.clone()), vec![]));
+    }
     let mut projects: Vec<_> = projects.into_iter().collect();
-    projects.sort_by_key(|(k, (p, _))| {
+    projects.sort_by_key(|(k, (p, rows))| {
         (
             p.as_ref()
                 .and_then(|p| {
@@ -664,6 +701,14 @@ unsafe fn paint(hwnd: HWND, state: &mut State) -> windows::core::Result<()> {
                     })
                 })
                 .unwrap_or(usize::MAX),
+            std::cmp::Reverse(if state.prefs.sort_recent {
+                rows.iter()
+                    .filter_map(|r| r.root.start_100ns)
+                    .max()
+                    .unwrap_or(0)
+            } else {
+                0
+            }),
             k.clone(),
         )
     });
@@ -745,8 +790,98 @@ unsafe fn paint(hwnd: HWND, state: &mut State) -> windows::core::Result<()> {
                 r: rect(6., y, w - 6., y + 21.),
                 click: Click::Project(idx),
             });
+            r.txt(
+                "▶",
+                &r.small,
+                rect(w - 110., y, w - 92., y + 19.),
+                th.accent,
+            );
+            state.hits.push(Hit {
+                r: rect(w - 115., y, w - 91., y + 21.),
+                click: Click::Play(idx),
+            });
+            let favorites = state
+                .prefs
+                .starred
+                .iter()
+                .filter(|(project, _)| same_path(project, p))
+                .collect::<Vec<_>>();
+            if !favorites.is_empty() {
+                let scripts = project_scripts(p, &state.prefs);
+                let mut xx = 17.;
+                y += 23.;
+                for (_, name) in favorites.into_iter().take(4) {
+                    if let Some(script) = scripts.iter().find(|s| &s.name == name) {
+                        let label = format!("▶ {}", truncate(name, 12));
+                        let width = (label.chars().count() as f32 * 6.5 + 12.).min(112.);
+                        if xx + width >= w - 10. {
+                            break;
+                        }
+                        let index = state.favorite_scripts.len();
+                        state.favorite_scripts.push(script.clone());
+                        r.box_round(rect(xx, y, xx + width, y + 19.), 5., th.card);
+                        r.txt(
+                            &label,
+                            &r.small,
+                            rect(xx + 5., y, xx + width, y + 20.),
+                            th.ink,
+                        );
+                        state.hits.push(Hit {
+                            r: rect(xx, y, xx + width, y + 21.),
+                            click: Click::Favorite(idx, index),
+                        });
+                        xx += width + 6.;
+                    }
+                }
+            }
         }
         y += 23.;
+        if let Some(p) = path.as_ref() {
+            for run in snapshot.runs.iter().filter(|r| same_path(&r.script.cwd, p)) {
+                let ix = state.run_ids.len();
+                state.run_ids.push(run.id.clone());
+                r.box_round(rect(14., y + 2., w - 14., y + 30.), 6., th.card);
+                r.dot(
+                    26.,
+                    y + 16.,
+                    3.,
+                    if run.active() {
+                        0x32d583
+                    } else if run.status == "crashed" || run.status == "failed" {
+                        0xff534b
+                    } else {
+                        th.subtle
+                    },
+                );
+                r.txt(
+                    &format!("▶ {}", truncate(&run.script.name, 20)),
+                    &r.normal,
+                    rect(36., y + 3., w - 150., y + 29.),
+                    th.ink,
+                );
+                r.txt(
+                    &format!(
+                        "{}{}",
+                        run.status,
+                        run.exit.map(|n| format!(" ({n})")).unwrap_or_default()
+                    ),
+                    &r.small,
+                    rect(w - 150., y + 3., w - 68., y + 29.),
+                    th.muted,
+                );
+                r.txt(
+                    "Logs  •••",
+                    &r.small,
+                    rect(w - 66., y + 3., w - 18., y + 29.),
+                    th.accent,
+                );
+                state.hits.push(Hit {
+                    r: rect(14., y, w - 14., y + 32.),
+                    click: Click::RunMenu(ix),
+                });
+                y += 33.;
+            }
+        }
         let mut last_worktree = String::new();
         for service in rows {
             if !single {
@@ -1191,7 +1326,8 @@ unsafe fn paint(hwnd: HWND, state: &mut State) -> windows::core::Result<()> {
         );
     }
     r.target.EndDraw(None, None)?;
-    let desired = (natural + if issues > 0 || had_footer { 33. } else { 0. }).clamp(126., 600.);
+    let desired = (natural + if issues > 0 || had_footer { 33. } else { 0. })
+        .clamp(126., state.prefs.panel_height.clamp(240, 900) as f32);
     if (desired - h).abs() > 3. {
         let _ = PostMessageW(
             hwnd,
@@ -1222,8 +1358,15 @@ unsafe fn position(hwnd: HWND) {
     };
     if GetMonitorInfoW(monitor, &mut info).as_bool() {
         let dpi = GetDpiForWindow(hwnd).max(96) as f32 / 96.;
-        let w = (440. * dpi) as i32;
-        let h = ((600. * dpi) as i32).min(info.rcWork.bottom - info.rcWork.top - 20);
+        let (pw, ph) = with_state(|s| {
+            (
+                s.prefs.panel_width.clamp(320, 650),
+                s.prefs.panel_height.clamp(240, 900),
+            )
+        })
+        .unwrap_or((440, 600));
+        let w = (pw as f32 * dpi) as i32;
+        let h = ((ph as f32 * dpi) as i32).min(info.rcWork.bottom - info.rcWork.top - 20);
         let _ = SetWindowPos(
             hwnd,
             HWND_TOPMOST,
@@ -1367,6 +1510,560 @@ unsafe fn popup(hwnd: HWND, menu: HMENU) -> i32 {
     with_state(|s| s.modal = false);
     id
 }
+
+fn same_path(a: &std::path::Path, b: &std::path::Path) -> bool {
+    a.to_string_lossy()
+        .eq_ignore_ascii_case(&b.to_string_lossy())
+}
+fn project_scripts(
+    path: &std::path::Path,
+    p: &crate::prefs::Prefs,
+) -> Vec<portbar_core::scripts::Script> {
+    let mut result = portbar_core::scripts::package_scripts(path);
+    result.extend(
+        p.custom_scripts
+            .iter()
+            .filter(|s| same_path(&s.cwd, path))
+            .cloned(),
+    );
+    result
+}
+unsafe fn show_message(hwnd: HWND, title: &str, message: &str, error: bool) {
+    let title = wide(title);
+    let message = wide(message);
+    with_state(|s| s.modal = true);
+    MessageBoxW(
+        hwnd,
+        PCWSTR(message.as_ptr()),
+        PCWSTR(title.as_ptr()),
+        MB_OK
+            | if error {
+                MB_ICONERROR
+            } else {
+                MB_ICONINFORMATION
+            },
+    );
+    with_state(|s| s.modal = false);
+}
+unsafe fn start_script(hwnd: HWND, script: portbar_core::scripts::Script) {
+    let text = wide(&format!(
+        "Run '{}' in {}?\n\n{}",
+        script.name,
+        pretty_path(&script.cwd),
+        truncate(&script.command, 500)
+    ));
+    with_state(|s| s.modal = true);
+    let answer = MessageBoxW(
+        hwnd,
+        PCWSTR(text.as_ptr()),
+        w!("Run project script"),
+        MB_YESNO | MB_ICONQUESTION,
+    );
+    with_state(|s| s.modal = false);
+    if answer != IDYES {
+        return;
+    }
+    let cwd = script.cwd.clone();
+    match crate::runs::start(script) {
+        Ok(_) => {
+            with_state(|s| {
+                s.prefs.pin(cwd);
+                let _ = s.prefs.save();
+            });
+        }
+        Err(e) => show_message(hwnd, "Cannot run script", &e, true),
+    }
+    let _ = InvalidateRect(hwnd, None, false);
+}
+unsafe fn play_menu(hwnd: HWND, i: usize) {
+    let Some((path, prefs)) =
+        with_state(|s| s.paths.get(i).map(|p| (p.clone(), s.prefs.clone()))).flatten()
+    else {
+        return;
+    };
+    let scripts = project_scripts(&path, &prefs);
+    let Ok(menu) = CreatePopupMenu() else {
+        return;
+    };
+    with_state(|s| s.modal = true);
+    let _ = AppendMenuW(menu, MF_STRING, 1, w!("Add custom command…"));
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    if scripts.is_empty() {
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING | MF_GRAYED,
+            0,
+            w!("No package scripts found"),
+        );
+    }
+    let star = CreatePopupMenu().ok();
+    let mut count = 0;
+    for (j, s) in scripts.iter().enumerate().take(128) {
+        let buf = wide(&format!("Run {}", s.name));
+        let _ = AppendMenuW(menu, MF_STRING, 100 + j, PCWSTR(buf.as_ptr()));
+        count += 1;
+        if let Some(star) = star {
+            let buf = wide(&s.name);
+            let checked = prefs
+                .starred
+                .iter()
+                .any(|(p, name)| same_path(p, &path) && *name == s.name);
+            let _ = AppendMenuW(
+                star,
+                MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED },
+                300 + j,
+                PCWSTR(buf.as_ptr()),
+            );
+        }
+    }
+    if let Some(star) = star {
+        if count > 0 {
+            let _ = AppendMenuW(menu, MF_POPUP, star.0 as usize, w!("Star / unstar script"));
+        } else {
+            let _ = DestroyMenu(star);
+        }
+    }
+    match popup(hwnd, menu) {
+        1 => {
+            with_state(|s| s.modal = true);
+            let fields = crate::forms::prompt(
+                hwnd,
+                "Add custom command",
+                &[
+                    ("Name", ""),
+                    ("Command (PowerShell by default)", ""),
+                    ("Stop command (optional PowerShell)", ""),
+                    ("Shell: powershell / cmd", "powershell"),
+                ],
+            );
+            with_state(|s| s.modal = false);
+            if let Some(v) = fields {
+                if v[0].trim().is_empty() || v[1].trim().is_empty() {
+                    show_message(
+                        hwnd,
+                        "Custom command",
+                        "Name and command are required.",
+                        true,
+                    );
+                    return;
+                }
+                let script = portbar_core::scripts::Script {
+                    name: v[0].trim().to_owned(),
+                    command: v[1].clone(),
+                    cwd: path.clone(),
+                    kind: if v[3].eq_ignore_ascii_case("cmd") {
+                        portbar_core::scripts::ScriptKind::Cmd
+                    } else {
+                        portbar_core::scripts::ScriptKind::PowerShell
+                    },
+                    stop: if v[2].trim().is_empty() {
+                        None
+                    } else {
+                        Some(v[2].clone())
+                    },
+                };
+                with_state(|s| {
+                    s.prefs
+                        .custom_scripts
+                        .retain(|z| !(same_path(&z.cwd, &path) && z.name == script.name));
+                    s.prefs.custom_scripts.push(script);
+                    s.prefs.pin(path);
+                    let _ = s.prefs.save();
+                });
+            }
+        }
+        j @ 100..=227 => {
+            if let Some(s) = scripts.get((j - 100) as usize) {
+                start_script(hwnd, s.clone());
+            }
+        }
+        j @ 300..=427 => {
+            if let Some(sc) = scripts.get((j - 300) as usize) {
+                with_state(|s| {
+                    if let Some(k) = s
+                        .prefs
+                        .starred
+                        .iter()
+                        .position(|(p, n)| same_path(p, &path) && *n == sc.name)
+                    {
+                        s.prefs.starred.remove(k);
+                    } else {
+                        s.prefs.starred.push((path.clone(), sc.name.clone()));
+                        s.prefs.pin(path);
+                    }
+                    let _ = s.prefs.save();
+                });
+            }
+        }
+        _ => {}
+    }
+    let _ = InvalidateRect(hwnd, None, false);
+}
+
+const LOG_CLASS: PCWSTR = w!("Portbar.Native.Log");
+struct LogState {
+    hwnd: HWND,
+    id: String,
+    name: String,
+    scroll: usize,
+    renderer: Option<Renderer>,
+}
+thread_local! {static LOG:RefCell<Option<LogState>>=const{RefCell::new(None)};}
+unsafe fn open_log(owner: HWND, id: &str, name: &str) {
+    if let Some(hwnd) = LOG.with(|l| {
+        let mut l = l.borrow_mut();
+        l.as_mut().map(|s| {
+            s.id = id.to_owned();
+            s.name = name.to_owned();
+            s.scroll = 0;
+            s.hwnd
+        })
+    }) {
+        let title = wide(&format!("Portbar — {name} log"));
+        let _ = SetWindowTextW(hwnd, PCWSTR(title.as_ptr()));
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = InvalidateRect(hwnd, None, false);
+        return;
+    }
+    let Ok(module) = GetModuleHandleW(PCWSTR::null()) else {
+        return;
+    };
+    let inst = HINSTANCE(module.0);
+    let wc = WNDCLASSEXW {
+        cbSize: size_of::<WNDCLASSEXW>() as u32,
+        hInstance: inst,
+        lpszClassName: LOG_CLASS,
+        lpfnWndProc: Some(log_proc),
+        hCursor: LoadCursorW(HINSTANCE::default(), IDC_ARROW).unwrap_or_default(),
+        ..Default::default()
+    };
+    RegisterClassExW(&wc);
+    let title = wide(&format!("Portbar — {name} log"));
+    let mut rc = RECT::default();
+    let _ = GetWindowRect(owner, &mut rc);
+    let Ok(hwnd) = CreateWindowExW(
+        WS_EX_TOOLWINDOW,
+        LOG_CLASS,
+        PCWSTR(title.as_ptr()),
+        WS_OVERLAPPEDWINDOW,
+        (rc.left - 640).max(0),
+        rc.top.max(0),
+        660,
+        440,
+        HWND::default(),
+        None,
+        inst,
+        None,
+    ) else {
+        return;
+    };
+    LOG.with(|l| {
+        *l.borrow_mut() = Some(LogState {
+            hwnd,
+            id: id.to_owned(),
+            name: name.to_owned(),
+            scroll: 0,
+            renderer: None,
+        })
+    });
+    SetTimer(hwnd, 1, 500, None);
+    let _ = ShowWindow(hwnd, SW_SHOW);
+    let _ = SetForegroundWindow(hwnd);
+    let _ = InvalidateRect(hwnd, None, false);
+}
+unsafe extern "system" fn log_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    match msg {
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let _ = BeginPaint(hwnd, &mut ps);
+            LOG.with(|slot| {
+                let mut slot = slot.borrow_mut();
+                if let Some(s) = slot.as_mut() {
+                    if s.renderer.is_none() {
+                        s.renderer = Renderer::new(hwnd, false).ok();
+                    }
+                    if let Some(r) = s.renderer.as_ref() {
+                        let th = theme();
+                        r.target.BeginDraw();
+                        r.target.Clear(Some(&color(th.bg)));
+                        r.txt(
+                            &format!("{} — live log · Ctrl+C copy · scroll for history", s.name),
+                            &r.title,
+                            rect(14., 5., r.width - 10., 31.),
+                            th.ink,
+                        );
+                        r.line(8., 33., r.width - 8., 33., th.divider, 1.);
+                        let txt = crate::runs::log(&s.id);
+                        let lines = txt.lines().collect::<Vec<_>>();
+                        let count = ((r.height - 44.) / 16.).max(1.) as usize;
+                        let end = lines
+                            .len()
+                            .saturating_sub(s.scroll.min(lines.len().saturating_sub(count)));
+                        let start = end.saturating_sub(count);
+                        let mut y = 38.;
+                        let pal = [
+                            0x333333, 0xef5350, 0x56d364, 0xe3b341, 0x58a6ff, 0xc678dd, 0x56b6c2,
+                            0xe0e0e0, 0x999999, 0xff7b72, 0x7ee787, 0xf2cc60, 0xa5d6ff, 0xd2a8ff,
+                            0x8bdbdf, 0xffffff,
+                        ];
+                        for line in &lines[start..end] {
+                            let mut x = 12.;
+                            for part in portbar_core::scripts::ansi_spans(line) {
+                                let text = part.text.replace('\t', "    ");
+                                if x >= r.width - 12. {
+                                    break;
+                                }
+                                let n = text.chars().count();
+                                let width = n as f32 * 6.65;
+                                let c = part
+                                    .foreground
+                                    .map(|a| pal[a.min(15) as usize])
+                                    .unwrap_or(th.ink);
+                                r.txt(
+                                    &text,
+                                    &r.mono,
+                                    rect(x, y, (x + width + 2.).min(r.width - 8.), y + 16.),
+                                    c,
+                                );
+                                x += width;
+                            }
+                            y += 16.;
+                        }
+                        if lines.is_empty() {
+                            r.txt(
+                                "Waiting for output…",
+                                &r.small,
+                                rect(12., 40., r.width - 10., 66.),
+                                th.muted,
+                            );
+                        }
+                        if r.target.EndDraw(None, None).is_err() {
+                            s.renderer = None;
+                        }
+                    }
+                }
+            });
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+        WM_ERASEBKGND => LRESULT(1),
+        WM_TIMER => {
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
+        WM_SIZE | WM_DPICHANGED | WM_SETTINGCHANGE => {
+            LOG.with(|l| {
+                if let Some(s) = l.borrow_mut().as_mut() {
+                    s.renderer = None;
+                }
+            });
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let d = ((w.0 >> 16) as u16 as i16) as i32;
+            LOG.with(|l| {
+                if let Some(s) = l.borrow_mut().as_mut() {
+                    s.scroll = (s.scroll as i32 + d / 120 * 3).clamp(0, 2000) as usize;
+                }
+            });
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            if w.0 == 27 {
+                let _ = DestroyWindow(hwnd);
+            } else if w.0 == 67
+                && windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x11) < 0
+            {
+                LOG.with(|l| {
+                    if let Some(s) = l.borrow().as_ref() {
+                        let txt = crate::runs::log(&s.id);
+                        let _ = copy_text(hwnd, &txt);
+                    }
+                });
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            let _ = KillTimer(hwnd, 1);
+            LOG.with(|l| *l.borrow_mut() = None);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, w, l),
+    }
+}
+unsafe fn run_menu(hwnd: HWND, id: &str) {
+    let Some(run) = crate::runs::list().into_iter().find(|r| r.id == id) else {
+        return;
+    };
+    let Ok(menu) = CreatePopupMenu() else {
+        return;
+    };
+    with_state(|s| s.modal = true);
+    let _ = AppendMenuW(menu, MF_STRING, 1, w!("View live log"));
+    if run.active() {
+        let _ = AppendMenuW(menu, MF_STRING, 2, w!("Stop script"));
+        let _ = AppendMenuW(menu, MF_STRING, 3, w!("Force stop"));
+        let _ = AppendMenuW(menu, MF_STRING, 4, w!("Restart script"));
+    } else {
+        let _ = AppendMenuW(menu, MF_STRING, 4, w!("Run again"));
+    }
+    let action = popup(hwnd, menu);
+    if action == 1 {
+        open_log(hwnd, &run.id, &run.script.name);
+        return;
+    }
+    if action == 4 && !run.active() {
+        start_script(hwnd, run.script);
+        return;
+    }
+    if (2..=4).contains(&action) {
+        with_state(|s| s.modal = true);
+        let prompt = wide(&format!(
+            "{} '{}' and its managed process tree?",
+            match action {
+                2 => "Stop",
+                3 => "Force stop",
+                _ => "Restart",
+            },
+            run.script.name
+        ));
+        let yes = MessageBoxW(
+            hwnd,
+            PCWSTR(prompt.as_ptr()),
+            w!("Confirm managed script action"),
+            MB_YESNO | MB_ICONWARNING,
+        ) == IDYES;
+        with_state(|s| s.modal = false);
+        if yes {
+            if let Err(e) = crate::runs::stop(id, action == 3, action == 4) {
+                show_message(hwnd, "Script action failed", &e, true);
+            }
+        }
+    }
+}
+
+unsafe fn settings(hwnd: HWND) {
+    let Some(p) = with_state(|s| s.prefs.clone()) else {
+        return;
+    };
+    let yn = |b| if b { "yes" } else { "no" };
+    let width = p.panel_width.to_string();
+    let height = p.panel_height.to_string();
+    let refresh = p.refresh_secs.to_string();
+    let clear = p.clear_minutes.to_string();
+    let forget = p.forget_hours.to_string();
+    let started = crate::startup::enabled();
+    let hidden = p.hidden_patterns.join(";");
+    let pinned = p
+        .pinned
+        .iter()
+        .map(|v| pretty_path(v))
+        .collect::<Vec<_>>()
+        .join("|");
+    let general = [
+        ("Start with Windows (yes/no)", yn(started)),
+        ("Stop scripts on quit (yes/no)", yn(p.stop_on_quit)),
+        ("Refresh interval seconds (1–10)", &refresh),
+        ("Clear finished logs after minutes (0 = never)", &clear),
+        ("Forget stopped services after hours", &forget),
+    ];
+    let panel = [
+        ("Glassy background (yes/no)", yn(p.glass)),
+        ("Compact density (yes/no)", yn(p.compact)),
+        ("Show command (yes/no)", yn(p.show_command)),
+        ("Show CPU sparkline (yes/no)", yn(p.show_sparkline)),
+        ("Show memory (yes/no)", yn(p.show_memory)),
+        ("Show uptime (yes/no)", yn(p.show_uptime)),
+        ("Show project icons (yes/no)", yn(p.show_project_icons)),
+        ("Show Other group (yes/no)", yn(p.show_other)),
+        ("Panel width (320–650)", &width),
+        ("Maximum panel height (240–900)", &height),
+    ];
+    let projects: [(&str, &str); 3] = [
+        ("Pinned folders in order ( | separated )", &pinned),
+        ("Hidden command patterns ( ; separated )", &hidden),
+        (
+            "Sort unpinned projects by recent activity (yes/no)",
+            yn(p.sort_recent),
+        ),
+    ];
+    with_state(|s| s.modal = true);
+    let result = crate::forms::prompt_tabbed(
+        hwnd,
+        "Portbar Settings",
+        &[
+            ("General", &general),
+            ("Panel", &panel),
+            ("Projects", &projects),
+        ],
+    );
+    with_state(|s| s.modal = false);
+    if let Some(v) = result {
+        if v.len() != 18 {
+            return;
+        }
+        let flag = |i: usize| v[i].eq_ignore_ascii_case("yes");
+        if flag(0) != started {
+            if let Err(e) = crate::startup::set_enabled(flag(0)) {
+                show_message(hwnd, "Startup settings", &e, true);
+            }
+        }
+        let result = with_state(|s| {
+            s.prefs.stop_on_quit = flag(1);
+            s.prefs.refresh_secs = v[2].parse::<u32>().unwrap_or(p.refresh_secs).clamp(1, 10);
+            s.prefs.clear_minutes = v[3].parse::<u32>().unwrap_or(p.clear_minutes).min(10080);
+            s.prefs.forget_hours = v[4].parse::<u32>().unwrap_or(p.forget_hours).clamp(1, 720);
+            s.prefs.glass = flag(5);
+            s.prefs.compact = flag(6);
+            s.prefs.show_command = flag(7);
+            s.prefs.show_sparkline = flag(8);
+            s.prefs.show_memory = flag(9);
+            s.prefs.show_uptime = flag(10);
+            s.prefs.show_project_icons = flag(11);
+            s.prefs.show_other = flag(12);
+            s.prefs.panel_width = v[13]
+                .parse::<u32>()
+                .unwrap_or(p.panel_width)
+                .clamp(320, 650);
+            s.prefs.panel_height = v[14]
+                .parse::<u32>()
+                .unwrap_or(p.panel_height)
+                .clamp(240, 900);
+            s.prefs.pinned.clear();
+            for path in v[15]
+                .split('|')
+                .map(str::trim)
+                .filter(|x| !x.is_empty())
+                .take(128)
+            {
+                let p = std::path::PathBuf::from(path);
+                if p.is_dir() {
+                    s.prefs.pin(p);
+                }
+            }
+            s.prefs.hidden_patterns = v[16]
+                .split(';')
+                .map(str::trim)
+                .filter(|x| !x.is_empty())
+                .take(64)
+                .map(str::to_owned)
+                .collect();
+            s.prefs.sort_recent = flag(17);
+            s.refresh.store(s.prefs.refresh_secs, Ordering::Release);
+            s.retention.store(s.prefs.clear_minutes, Ordering::Release);
+            s.renderer = None;
+            s.prefs.save()
+        });
+        if let Some(Err(e)) = result {
+            show_message(hwnd, "Settings not saved", &e, true);
+        }
+        position(hwnd);
+        let _ = InvalidateRect(hwnd, None, false);
+    }
+}
 unsafe fn toggles(hwnd: HWND) {
     with_state(|s| s.modal = true);
     let Some(p) = with_state(|s| s.prefs.clone()) else {
@@ -1377,6 +2074,8 @@ unsafe fn toggles(hwnd: HWND) {
         return;
     };
     let _ = AppendMenuW(menu, MF_STRING, 1, w!("Add a project…"));
+    let _ = AppendMenuW(menu, MF_STRING, 3, w!("Settings…"));
+    let _ = AppendMenuW(menu, MF_STRING, 4, w!("Clear finished runs"));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     for (id, label, checked) in [
         (11, "Compact density", p.compact),
@@ -1402,6 +2101,22 @@ unsafe fn toggles(hwnd: HWND) {
     match popup(hwnd, menu) {
         1 => action(hwnd, Click::Add),
         2 => action(hwnd, Click::Quit),
+        3 => settings(hwnd),
+        4 => {
+            with_state(|s| s.modal = true);
+            let yes = MessageBoxW(
+                hwnd,
+                w!("Remove finished Portbar run records and their saved logs?"),
+                w!("Clear finished runs"),
+                MB_YESNO | MB_ICONWARNING,
+            ) == IDYES;
+            with_state(|s| s.modal = false);
+            if yes {
+                if let Err(e) = crate::runs::clear_finished() {
+                    show_message(hwnd, "Clear runs", &e, true);
+                }
+            }
+        }
         19 => toggle_startup(hwnd),
         id @ 11..=18 => {
             with_state(|s| {
@@ -1454,6 +2169,9 @@ unsafe fn project_menu(hwnd: HWND, index: usize) {
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     let _ = AppendMenuW(menu, MF_STRING, 2, w!("Open folder"));
     let _ = AppendMenuW(menu, MF_STRING, 3, w!("Open in terminal"));
+    let _ = AppendMenuW(menu, MF_STRING, 4, w!("Project scripts"));
+    let _ = AppendMenuW(menu, MF_STRING, 5, w!("Move pin up"));
+    let _ = AppendMenuW(menu, MF_STRING, 6, w!("Move pin down"));
     match popup(hwnd, menu) {
         1 => {
             with_state(|s| {
@@ -1468,6 +2186,21 @@ unsafe fn project_menu(hwnd: HWND, index: usize) {
         }
         2 => reveal(hwnd, &path),
         3 => terminal(hwnd, &path),
+        4 => play_menu(hwnd, index),
+        n @ 5..=6 => {
+            with_state(|s| {
+                if let Some(k) = s.prefs.pinned.iter().position(|p| same_path(p, &path)) {
+                    let j = if n == 5 {
+                        k.saturating_sub(1)
+                    } else {
+                        (k + 1).min(s.prefs.pinned.len() - 1)
+                    };
+                    s.prefs.pinned.swap(k, j);
+                    let _ = s.prefs.save();
+                }
+            });
+            let _ = InvalidateRect(hwnd, None, false);
+        }
         _ => {}
     }
 }
@@ -1575,9 +2308,7 @@ unsafe fn context(hwnd: HWND, k: Option<Key>) {
                 toggles(hwnd);
             }
             13 => toggle_startup(hwnd),
-            6 => {
-                let _ = DestroyWindow(hwnd);
-            }
+            6 => action(hwnd, Click::Quit),
             _ => {}
         }
     }
@@ -1585,6 +2316,28 @@ unsafe fn context(hwnd: HWND, k: Option<Key>) {
 unsafe fn action(hwnd: HWND, c: Click) {
     match c {
         Click::Quit => {
+            if with_state(|s| s.prefs.stop_on_quit).unwrap_or(false) {
+                let runs = crate::runs::list()
+                    .into_iter()
+                    .filter(|r| r.active())
+                    .collect::<Vec<_>>();
+                if !runs.is_empty() {
+                    with_state(|s| s.modal = true);
+                    let yes = MessageBoxW(
+                        hwnd,
+                        w!("Stop all Portbar-managed scripts before quitting?"),
+                        w!("Confirm quit"),
+                        MB_YESNO | MB_ICONWARNING,
+                    ) == IDYES;
+                    with_state(|s| s.modal = false);
+                    if !yes {
+                        return;
+                    }
+                    for r in runs {
+                        let _ = crate::runs::stop(&r.id, false, false);
+                    }
+                }
+            }
             let _ = DestroyWindow(hwnd);
         }
         Click::Menu => toggles(hwnd),
@@ -1601,6 +2354,17 @@ unsafe fn action(hwnd: HWND, c: Click) {
             let _ = InvalidateRect(hwnd, None, false);
         }
         Click::Project(i) => project_menu(hwnd, i),
+        Click::Play(i) => play_menu(hwnd, i),
+        Click::RunMenu(i) => {
+            if let Some(id) = with_state(|s| s.run_ids.get(i).cloned()).flatten() {
+                run_menu(hwnd, &id);
+            }
+        }
+        Click::Favorite(_, i) => {
+            if let Some(script) = with_state(|s| s.favorite_scripts.get(i).cloned()).flatten() {
+                start_script(hwnd, script);
+            }
+        }
         Click::Service(k) | Click::Details(k) => {
             with_state(|s| {
                 s.detail = if s.detail == Some(k) { None } else { Some(k) };
@@ -1900,7 +2664,13 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
         }
     }
 }
-fn worker(shared: Arc<Mutex<Snapshot>>, running: Arc<AtomicBool>, hwnd: usize) {
+fn worker(
+    shared: Arc<Mutex<Snapshot>>,
+    running: Arc<AtomicBool>,
+    refresh: Arc<AtomicU32>,
+    retention: Arc<AtomicU32>,
+    hwnd: usize,
+) {
     let mut scanner = portbar_windows::Scanner::default();
     let mut prior = BTreeMap::new();
     let mut last = Instant::now();
@@ -1944,10 +2714,22 @@ fn worker(shared: Arc<Mutex<Snapshot>>, running: Arc<AtomicBool>, hwnd: usize) {
                 g.ready = true;
             }
         }
+        let keep = retention.load(Ordering::Acquire);
+        if keep > 0 {
+            let _ = crate::runs::clear_aged(keep);
+        }
+        let all_runs = crate::runs::list();
+        {
+            let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+            g.runs = Arc::new(all_runs);
+        }
         unsafe {
             let _ = PostMessageW(HWND(hwnd as *mut _), WM_UPDATE, WPARAM(0), LPARAM(0));
         }
-        while running.load(Ordering::Acquire) && cycle.elapsed() < Duration::from_secs(2) {
+        while running.load(Ordering::Acquire)
+            && cycle.elapsed()
+                < Duration::from_secs(refresh.load(Ordering::Acquire).clamp(1, 10) as u64)
+        {
             thread::sleep(Duration::from_millis(100));
         }
     }
@@ -2049,15 +2831,22 @@ pub fn run(qa: bool, startup: bool) -> Result<(), String> {
         }
         let shared = Arc::new(Mutex::new(Snapshot::default()));
         let running = Arc::new(AtomicBool::new(true));
+        let prefs = crate::prefs::Prefs::load();
+        let refresh = Arc::new(AtomicU32::new(prefs.refresh_secs.clamp(1, 10)));
+        let retention = Arc::new(AtomicU32::new(prefs.clear_minutes));
         STATE.with(|slot| {
             *slot.borrow_mut() = Some(State {
-                prefs: crate::prefs::Prefs::load(),
+                prefs,
                 paths: Vec::new(),
+                run_ids: Vec::new(),
+                favorite_scripts: Vec::new(),
                 qa,
                 full_cmd: None,
                 content_bottom: 0.,
                 shared: shared.clone(),
                 running: running.clone(),
+                refresh: refresh.clone(),
+                retention: retention.clone(),
                 renderer: None,
                 detail: None,
                 scroll: 0.,
@@ -2071,7 +2860,7 @@ pub fn run(qa: bool, startup: bool) -> Result<(), String> {
             })
         });
         let id = hwnd.0 as usize;
-        let task = thread::spawn(move || worker(shared, running, id));
+        let task = thread::spawn(move || worker(shared, running, refresh, retention, id));
         // Ordinary launches stay hidden in the notification area. QA is explicit.
         if qa {
             show(hwnd);
