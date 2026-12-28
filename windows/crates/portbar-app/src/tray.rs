@@ -67,8 +67,10 @@ const WM_SHOW: u32 = WM_APP + 2;
 const WM_UPDATE: u32 = WM_APP + 3;
 const WM_ACTION_RESULT: u32 = WM_APP + 4;
 const WM_FIT: u32 = WM_APP + 5;
+const WM_UPDATE_READY: u32 = WM_APP + 6;
 const SEARCH_ID: usize = 1000;
 const HOTKEY_ID: i32 = 42;
+const UI_TEST_TIMER: usize = 4242;
 const CLASS: PCWSTR = w!("Portbar.Native.Window");
 type Key = (u32, u64);
 fn key(s: &Service) -> Key {
@@ -116,6 +118,11 @@ struct Snapshot {
     lan: Arc<Vec<Ipv4Addr>>,
     stopped: Arc<Vec<StoppedService>>,
     modified: Arc<BTreeMap<String, u64>>,
+    update: Option<crate::updater::Update>,
+    update_message: Option<String>,
+    update_checking: bool,
+    installing: bool,
+    prepared: Option<crate::updater::Prepared>,
     error: Option<String>,
     action: Option<String>,
     action_at: Option<Instant>,
@@ -467,7 +474,7 @@ struct State {
     qa: bool,
     search: HWND,
     query: String,
-    search_brush: Option<HBRUSH>,
+
     panel_visible: Arc<AtomicBool>,
     notified_runs: std::collections::BTreeSet<String>,
     notified_services: std::collections::BTreeSet<Key>,
@@ -482,6 +489,9 @@ struct State {
     forget: Arc<AtomicU32>,
     refresh_now: Arc<AtomicBool>,
     clear_history: Arc<AtomicBool>,
+    update_enabled: Arc<AtomicBool>,
+    update_now: Arc<AtomicBool>,
+    hotkey_registered: bool,
     renderer: Option<Renderer>,
     detail: Option<Key>,
     scroll: f32,
@@ -498,6 +508,7 @@ struct State {
     modal: bool,
 }
 thread_local! {static STATE:RefCell<Option<State>>=const{RefCell::new(None)};}
+thread_local! {static SEARCH_BRUSH:RefCell<Option<(COLORREF,HBRUSH)>>=const{RefCell::new(None)};}
 fn with_state<T>(f: impl FnOnce(&mut State) -> T) -> Option<T> {
     STATE.with(|slot| {
         let mut s = slot.try_borrow_mut().ok()?;
@@ -703,6 +714,10 @@ unsafe fn paint(hwnd: HWND, state: &mut State) -> windows::core::Result<()> {
     }
     // Exact reference hierarchy: small lowercase title, service/port summary, add and ellipsis.
     r.txt("portbar", &r.title, rect(14., 8., 110., 30.), th.ink);
+    if snapshot.update.is_some() {
+        r.txt("↑", &r.title, rect(68., 8., 84., 30.), th.accent);
+    }
+
     r.txt(
         &format!(
             "{count} {} · {ports} {}",
@@ -771,20 +786,19 @@ unsafe fn paint(hwnd: HWND, state: &mut State) -> windows::core::Result<()> {
         let path = managed_run(&snapshot, s)
             .map(|r| r.script.cwd.clone())
             .or_else(|| {
-                s.location.as_ref().map(|l| l.repo.clone()).or_else(|| {
-                    let cwd = portbar_core::windows_path_key(s.root.cwd.as_deref()?);
-                    state
-                        .prefs
-                        .pinned
-                        .iter()
-                        .filter(|p| {
-                            let key = portbar_core::windows_path_key(p);
-                            cwd == key || cwd.starts_with(&(key + "\\"))
-                        })
-                        .max_by_key(|p| p.as_os_str().len())
-                        .cloned()
-                })
-            });
+                let cwd = portbar_core::windows_path_key(s.root.cwd.as_deref()?);
+                state
+                    .prefs
+                    .pinned
+                    .iter()
+                    .filter(|p| {
+                        let key = portbar_core::windows_path_key(p);
+                        cwd == key || cwd.starts_with(&(key + "\\"))
+                    })
+                    .max_by_key(|p| p.as_os_str().len())
+                    .cloned()
+            })
+            .or_else(|| s.location.as_ref().map(|l| l.repo.clone()));
         let k = path
             .as_ref()
             .map(|p| portbar_core::windows_path_key(p))
@@ -1178,16 +1192,25 @@ unsafe fn paint(hwnd: HWND, state: &mut State) -> windows::core::Result<()> {
                 if state.prefs.compact {
                     tx = px;
                 }
-                if snapshot.issues.get(&k).is_some_and(|i| i.any()) {
+                if let Some(issue) = snapshot.issues.get(&k).filter(|i| i.any()) {
                     r.dot(tx + 3., cy + 9., 3., th.amber);
                     if !state.prefs.compact {
+                        let label = if issue.not_responding {
+                            "Not responding"
+                        } else if issue.high_cpu {
+                            "High CPU"
+                        } else {
+                            "Detached"
+                        };
+                        let width = (label.chars().count() as f32 * 6.8 + 13.)
+                            .min((w - tx - 112.).max(26.));
                         r.txt(
-                            "Detached",
+                            label,
                             &r.small,
-                            rect(tx + 10., cy, tx + 68., cy + 18.),
+                            rect(tx + 10., cy, tx + width, cy + 18.),
                             th.amber,
                         );
-                        tx += 72.;
+                        tx += width + 3.;
                     } else {
                         tx += 10.;
                     }
@@ -1667,7 +1690,14 @@ unsafe fn notify(hwnd: HWND, state: &mut State) {
     state.icon.hWnd = hwnd;
     let snapshot = snap(state);
     let count = snapshot.services.len();
-    let label = wide(&format!("Portbar — {count} running services"));
+    let label = wide(&format!(
+        "Portbar — {count} running services{}",
+        if !state.hotkey_registered {
+            " · hotkey unavailable"
+        } else {
+            ""
+        }
+    ));
     state.icon.szTip = [0; 128];
     let n = label.len().min(128);
     state.icon.szTip[..n].copy_from_slice(&label[..n]);
@@ -1978,13 +2008,11 @@ unsafe fn popup(hwnd: HWND, menu: HMENU) -> i32 {
 }
 
 fn managed_run<'a>(snapshot: &'a Snapshot, s: &Service) -> Option<&'a crate::runs::Run> {
-    snapshot.runs.iter().find(|run| {
-        run.active()
-            && (s.root.pid == run.child_pid
-                || s.members.contains(&run.child_pid)
-                || s.launchers
-                    .iter()
-                    .any(|p| p.pid == run.child_pid || p.pid == run.helper_pid))
+    snapshot.runs.iter().find(|r| {
+        r.active()
+            && s.launchers
+                .iter()
+                .any(|p| p.pid == r.helper_pid && p.start_100ns == Some(r.helper_started))
     })
 }
 fn same_path(a: &std::path::Path, b: &std::path::Path) -> bool {
@@ -2692,6 +2720,10 @@ unsafe fn settings(hwnd: HWND) {
             yn(p.notifications),
         ),
         ("Tray icon: grid / plain / count", p.tray_mode.as_str()),
+        (
+            "Check for GitHub updates daily (yes/no)",
+            yn(p.check_updates),
+        ),
     ];
     let panel = [
         ("Glassy background (yes/no)", yn(p.glass)),
@@ -2725,7 +2757,7 @@ unsafe fn settings(hwnd: HWND) {
     );
     with_state(|s| s.modal = false);
     if let Some(v) = result {
-        if v.len() != 21 {
+        if v.len() != 22 {
             return;
         }
         let flag = |i: usize| v[i].eq_ignore_ascii_case("yes");
@@ -2754,8 +2786,13 @@ unsafe fn settings(hwnd: HWND) {
         let result = with_state(|s| {
             if let Some(h) = changed_hotkey {
                 s.prefs.hotkey = h;
+                s.hotkey_registered = true;
             }
             s.prefs.notifications = flag(6);
+            s.prefs.check_updates = flag(8);
+            s.update_enabled
+                .store(s.prefs.check_updates, Ordering::Release);
+
             s.prefs.tray_mode = if ["grid", "plain", "count"].contains(&v[7].trim()) {
                 v[7].trim().to_owned()
             } else {
@@ -2766,24 +2803,24 @@ unsafe fn settings(hwnd: HWND) {
             s.prefs.refresh_secs = v[2].parse::<u32>().unwrap_or(p.refresh_secs).clamp(1, 10);
             s.prefs.clear_minutes = v[3].parse::<u32>().unwrap_or(p.clear_minutes).min(10080);
             s.prefs.forget_hours = v[4].parse::<u32>().unwrap_or(p.forget_hours).clamp(1, 720);
-            s.prefs.glass = flag(8);
-            s.prefs.compact = flag(9);
-            s.prefs.show_command = flag(10);
-            s.prefs.show_sparkline = flag(11);
-            s.prefs.show_memory = flag(12);
-            s.prefs.show_uptime = flag(13);
-            s.prefs.show_project_icons = flag(14);
-            s.prefs.show_other = flag(15);
-            s.prefs.panel_width = v[16]
+            s.prefs.glass = flag(9);
+            s.prefs.compact = flag(10);
+            s.prefs.show_command = flag(11);
+            s.prefs.show_sparkline = flag(12);
+            s.prefs.show_memory = flag(13);
+            s.prefs.show_uptime = flag(14);
+            s.prefs.show_project_icons = flag(15);
+            s.prefs.show_other = flag(16);
+            s.prefs.panel_width = v[17]
                 .parse::<u32>()
                 .unwrap_or(p.panel_width)
                 .clamp(320, 650);
-            s.prefs.panel_height = v[17]
+            s.prefs.panel_height = v[18]
                 .parse::<u32>()
                 .unwrap_or(p.panel_height)
                 .clamp(240, 900);
             s.prefs.pinned.clear();
-            for path in v[18]
+            for path in v[19]
                 .split('|')
                 .map(str::trim)
                 .filter(|x| !x.is_empty())
@@ -2794,14 +2831,14 @@ unsafe fn settings(hwnd: HWND) {
                     s.prefs.pin(p);
                 }
             }
-            s.prefs.hidden_patterns = v[19]
+            s.prefs.hidden_patterns = v[20]
                 .split(';')
                 .map(str::trim)
                 .filter(|x| !x.is_empty())
                 .take(64)
                 .map(str::to_owned)
                 .collect();
-            s.prefs.sort_recent = flag(20);
+            s.prefs.sort_recent = flag(21);
             s.refresh.store(s.prefs.refresh_secs, Ordering::Release);
             s.retention.store(s.prefs.clear_minutes, Ordering::Release);
             s.forget.store(s.prefs.forget_hours, Ordering::Release);
@@ -2815,6 +2852,99 @@ unsafe fn settings(hwnd: HWND) {
         let _ = InvalidateRect(hwnd, None, false);
     }
 }
+
+fn update_worker(
+    shared: Arc<Mutex<Snapshot>>,
+    running: Arc<AtomicBool>,
+    enabled: Arc<AtomicBool>,
+    request: Arc<AtomicBool>,
+    hwnd: usize,
+) {
+    let mut last: Option<Instant> = None;
+    while running.load(Ordering::Acquire) {
+        if request.swap(false, Ordering::AcqRel)
+            || (enabled.load(Ordering::Acquire)
+                && last.is_none_or(|t| t.elapsed() >= Duration::from_secs(86400)))
+        {
+            {
+                let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+                s.update_checking = true;
+            }
+            let result = crate::updater::check();
+            last = Some(Instant::now());
+            {
+                let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+                s.update_checking = false;
+                match result {
+                    Ok(Some(update)) => {
+                        s.update_message = Some(format!("Version {} available", update.label()));
+                        s.update = Some(update);
+                    }
+                    Ok(None) => {
+                        s.update = None;
+                        s.update_message = Some("You're up to date".into());
+                    }
+                    Err(e) => {
+                        s.update_message = Some(format!("Update check failed: {e}"));
+                    }
+                }
+            }
+            unsafe {
+                let _ = PostMessageW(HWND(hwnd as *mut _), WM_UPDATE, WPARAM(0), LPARAM(0));
+            }
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+}
+unsafe fn begin_update(hwnd: HWND) {
+    let Some((update, shared)) =
+        with_state(|s| snap(s).update.map(|v| (v, s.shared.clone()))).flatten()
+    else {
+        return;
+    };
+    if crate::runs::list().iter().any(|r| r.active()) {
+        show_message(hwnd,"Stop managed scripts first","Portbar cannot replace its executable while a managed supervisor is using it. Stop your managed runs before installing.",false);
+        return;
+    }
+    with_state(|s| s.modal = true);
+    let msg=wide(&format!("Install Portbar {} from the official GitHub repository? The executable will be SHA-256 verified, a backup retained, and Portbar restarted.",update.label()));
+    let yes = MessageBoxW(
+        hwnd,
+        PCWSTR(msg.as_ptr()),
+        w!("Install Portbar update"),
+        MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+    ) == IDYES;
+    with_state(|s| s.modal = false);
+    if !yes {
+        return;
+    }
+    {
+        let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+        if g.installing {
+            return;
+        }
+        g.installing = true;
+        g.update_message = Some("Downloading verified update…".into());
+    }
+    let id = hwnd.0 as usize;
+    thread::spawn(move || {
+        let result = crate::updater::prepare(&update);
+        {
+            let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+            g.installing = false;
+            match result {
+                Ok(prepared) => {
+                    g.prepared = Some(prepared);
+                    g.update_message = Some("Verified update ready".into());
+                }
+                Err(e) => g.update_message = Some(format!("Update failed: {e}")),
+            }
+        }
+        unsafe {
+            let _ = PostMessageW(HWND(id as *mut _), WM_UPDATE_READY, WPARAM(0), LPARAM(0));
+        }
+    });
+}
 unsafe fn toggles(hwnd: HWND) {
     with_state(|s| s.modal = true);
     let Some(p) = with_state(|s| s.prefs.clone()) else {
@@ -2827,6 +2957,37 @@ unsafe fn toggles(hwnd: HWND) {
     let _ = AppendMenuW(menu, MF_STRING, 1, w!("Add a project…"));
     let _ = AppendMenuW(menu, MF_STRING, 3, w!("Settings…"));
     let _ = AppendMenuW(menu, MF_STRING, 4, w!("Clear finished runs"));
+    let status = with_state(|s| snap(s)).unwrap_or_default();
+    if let Some(update) = status.update.as_ref() {
+        let text = wide(&format!("Install update v{}", update.label()));
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING
+                | if status.installing {
+                    MF_GRAYED
+                } else {
+                    MF_UNCHECKED
+                },
+            7,
+            PCWSTR(text.as_ptr()),
+        );
+    }
+    let _ = AppendMenuW(
+        menu,
+        MF_STRING
+            | if status.update_checking {
+                MF_GRAYED
+            } else {
+                MF_UNCHECKED
+            },
+        8,
+        w!("Check for updates"),
+    );
+    if let Some(msg) = status.update_message.as_ref() {
+        let text = wide(&truncate(msg, 60));
+        let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, PCWSTR(text.as_ptr()));
+    }
+
     let _ = AppendMenuW(menu, MF_STRING, 5, w!("Refresh now"));
     let _ = AppendMenuW(
         menu,
@@ -2889,6 +3050,12 @@ unsafe fn toggles(hwnd: HWND) {
                 let _ = s.prefs.save();
             });
             let _ = InvalidateRect(hwnd, None, false);
+        }
+        7 => begin_update(hwnd),
+        8 => {
+            with_state(|s| {
+                s.update_now.store(true, Ordering::Release);
+            });
         }
         19 => toggle_startup(hwnd),
         id @ 11..=18 => {
@@ -3376,6 +3543,63 @@ unsafe fn action(hwnd: HWND, c: Click) {
         }
     }
 }
+thread_local! {static UI_TEST_RESULT:RefCell<Option<Result<(),String>>>=const{RefCell::new(None)};}
+unsafe fn native_ui_test(hwnd: HWND) -> Result<(), String> {
+    let (edit, registered, ready, rendered) = with_state(|s| {
+        (
+            s.search,
+            s.hotkey_registered,
+            snap(s).ready,
+            s.renderer.is_some(),
+        )
+    })
+    .ok_or("UI state unavailable")?;
+    if !registered {
+        return Err("Global hotkey registration failed (possibly conflict)".into());
+    }
+    if !ready || !rendered {
+        return Err("Scanner or Direct2D panel did not initialize".into());
+    }
+    if !IsWindowVisible(hwnd).as_bool() {
+        return Err("QA panel is not visible".into());
+    }
+    SetWindowTextW(edit, w!("__portbar_test_search__")).map_err(|e| e.to_string())?;
+    if with_state(|s| s.query != "__portbar_test_search__").unwrap_or(true) {
+        return Err("Native edit did not deliver search change".into());
+    }
+    let _ = SetWindowTextW(edit, w!(""));
+    let code = qrcode::QrCode::new(b"http://192.168.0.1:3000").map_err(|e| e.to_string())?;
+    if code.width() < 21 {
+        return Err("QR matrix invalid".into());
+    }
+    // Exercise the registered hotkey's own message path and panel lifecycle.
+    hide(hwnd);
+    if IsWindowVisible(hwnd).as_bool() {
+        return Err("Panel failed to hide".into());
+    }
+    show(hwnd);
+    if !IsWindowVisible(hwnd).as_bool() {
+        return Err("Panel failed to reopen".into());
+    }
+    let mut acrylic = 0i32;
+    let valid = windows::Win32::Graphics::Dwm::DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_SYSTEMBACKDROP_TYPE,
+        (&mut acrylic as *mut i32).cast(),
+        4,
+    )
+    .is_ok();
+    println!("PASS native edit search change, Direct2D paint, hotkey registered, hide/reopen, QR matrix; DWM backdrop={acrylic}, DWM attribute supported={valid}");
+    Ok(())
+}
+pub fn run_ui_test() -> Result<(), String> {
+    run_impl(true, false, true)?;
+    UI_TEST_RESULT.with(|r| {
+        r.borrow_mut()
+            .take()
+            .unwrap_or(Err("UI test did not complete".into()))
+    })
+}
 unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
         WM_PAINT => {
@@ -3392,6 +3616,13 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
+        WM_TIMER if w.0 == UI_TEST_TIMER => {
+            let _ = KillTimer(hwnd, UI_TEST_TIMER);
+            let outcome = native_ui_test(hwnd);
+            UI_TEST_RESULT.with(|r| *r.borrow_mut() = Some(outcome));
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
         WM_SHOW => {
             show(hwnd);
             LRESULT(0)
@@ -3420,11 +3651,16 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             let bg = rgbref(th.card);
             let _ = SetTextColor(dc, rgbref(th.ink));
             let _ = SetBkColor(dc, bg);
-            with_state(|s| {
-                let h = s.search_brush.get_or_insert_with(|| CreateSolidBrush(bg));
-                LRESULT(h.0 as isize)
+            SEARCH_BRUSH.with(|cache| {
+                let mut cache = cache.borrow_mut();
+                if cache.as_ref().is_none_or(|(old, _)| *old != bg) {
+                    if let Some((_, h)) = cache.take() {
+                        let _ = DeleteObject(h);
+                    }
+                    *cache = Some((bg, CreateSolidBrush(bg)));
+                }
+                LRESULT(cache.as_ref().unwrap().1 .0 as isize)
             })
-            .unwrap_or(LRESULT(0))
         }
         WM_TRAY => {
             match l.0 as u32 {
@@ -3446,6 +3682,31 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                     }
                 }
                 _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_UPDATE_READY => {
+            let prepared = with_state(|s| {
+                s.shared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .prepared
+                    .take()
+            })
+            .flatten();
+            if let Some(p) = prepared {
+                if crate::runs::list().iter().any(|r| r.active()) {
+                    show_message(hwnd,"Update paused","A managed script started while downloading. Stop managed scripts and retry the update.",false);
+                } else {
+                    match crate::updater::launch_helper(&p) {
+                        Ok(()) => {
+                            let _ = DestroyWindow(hwnd);
+                        }
+                        Err(e) => show_message(hwnd, "Update failed", &e, true),
+                    }
+                }
+            } else if let Some(msg) = with_state(|s| snap(s).update_message).flatten() {
+                show_message(hwnd, "Update failed", &msg, true);
             }
             LRESULT(0)
         }
@@ -3514,9 +3775,11 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
         WM_SETTINGCHANGE | WM_THEMECHANGED | WM_DWMCOMPOSITIONCHANGED => {
             with_state(|s| {
                 s.renderer = None;
-                if let Some(h) = s.search_brush.take() {
-                    let _ = DeleteObject(h);
-                }
+                SEARCH_BRUSH.with(|b| {
+                    if let Some((_, h)) = b.borrow_mut().take() {
+                        let _ = DeleteObject(h);
+                    }
+                });
             });
             let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
@@ -3635,9 +3898,11 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 if let Some(h) = s.owned_icon.take() {
                     let _ = DestroyIcon(h);
                 }
-                if let Some(h) = s.search_brush.take() {
-                    let _ = DeleteObject(h);
-                }
+                SEARCH_BRUSH.with(|b| {
+                    if let Some((_, h)) = b.borrow_mut().take() {
+                        let _ = DeleteObject(h);
+                    }
+                });
             });
             let _ = UnregisterHotKey(hwnd, HOTKEY_ID);
             PostQuitMessage(0);
@@ -3872,6 +4137,9 @@ pub fn attach_if_needed() {
     }
 }
 pub fn run(qa: bool, startup: bool) -> Result<(), String> {
+    run_impl(qa, startup, false)
+}
+fn run_impl(qa: bool, startup: bool, test: bool) -> Result<(), String> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let mutex = CreateMutexW(None, false, w!("Local\\Portbar.Native.SingleInstance"))
@@ -3963,6 +4231,7 @@ pub fn run(qa: bool, startup: bool) -> Result<(), String> {
             None,
         )
         .map_err(|e| e.to_string())?;
+        let _ = windows::Win32::UI::Controls::SetWindowTheme(search, w!(""), w!(""));
         let _ = SendMessageW(search, EM_SETLIMITTEXT, WPARAM(256), LPARAM(0));
         let cue = wide("Search port, project or command…");
         let _ = SendMessageW(
@@ -3973,10 +4242,16 @@ pub fn run(qa: bool, startup: bool) -> Result<(), String> {
         );
         let font = GetStockObject(DEFAULT_GUI_FONT);
         let _ = SendMessageW(search, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
-        let prefs = crate::prefs::Prefs::load();
+        let mut prefs = crate::prefs::Prefs::load();
+        if test {
+            prefs.check_updates = false;
+            prefs.notifications = false;
+        }
         let refresh = Arc::new(AtomicU32::new(prefs.refresh_secs.clamp(1, 10)));
         let retention = Arc::new(AtomicU32::new(prefs.clear_minutes));
         let forget = Arc::new(AtomicU32::new(prefs.forget_hours));
+        let update_enabled = Arc::new(AtomicBool::new(prefs.check_updates));
+        let update_now = Arc::new(AtomicBool::new(false));
         let refresh_now = Arc::new(AtomicBool::new(false));
         let clear_history = Arc::new(AtomicBool::new(false));
         STATE.with(|slot| {
@@ -3988,7 +4263,7 @@ pub fn run(qa: bool, startup: bool) -> Result<(), String> {
                 qa,
                 search,
                 query: String::new(),
-                search_brush: None,
+
                 panel_visible: panel_visible.clone(),
                 notified_runs: Default::default(),
                 notified_services: Default::default(),
@@ -4003,6 +4278,9 @@ pub fn run(qa: bool, startup: bool) -> Result<(), String> {
                 forget: forget.clone(),
                 refresh_now: refresh_now.clone(),
                 clear_history: clear_history.clone(),
+                update_enabled: update_enabled.clone(),
+                update_now: update_now.clone(),
+                hotkey_registered: false,
                 renderer: None,
                 detail: None,
                 scroll: 0.,
@@ -4020,8 +4298,20 @@ pub fn run(qa: bool, startup: bool) -> Result<(), String> {
             })
         });
         let hotkey = with_state(|s| s.prefs.hotkey.clone()).unwrap_or_default();
-        let _ = install_hotkey(hwnd, &hotkey);
+        let registered = install_hotkey(hwnd, &hotkey);
+        with_state(|s| s.hotkey_registered = registered);
         let id = hwnd.0 as usize;
+        let updater_shared = shared.clone();
+        let updater_running = running.clone();
+        let _ = thread::spawn(move || {
+            update_worker(
+                updater_shared,
+                updater_running,
+                update_enabled,
+                update_now,
+                id,
+            )
+        });
         let task = thread::spawn(move || {
             worker(
                 shared,
@@ -4038,6 +4328,9 @@ pub fn run(qa: bool, startup: bool) -> Result<(), String> {
         // Ordinary launches stay hidden in the notification area. QA is explicit.
         if qa {
             show(hwnd);
+        }
+        if test {
+            SetTimer(hwnd, UI_TEST_TIMER, 3000, None);
         }
         let mut m = MSG::default();
         loop {

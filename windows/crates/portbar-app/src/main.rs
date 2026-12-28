@@ -19,6 +19,8 @@ mod startup;
 mod tray;
 #[cfg(windows)]
 mod tray_icon;
+#[cfg(windows)]
+mod updater;
 #[cfg(not(windows))]
 fn main() {
     eprintln!("Portbar scanner runs on Windows x64.");
@@ -31,6 +33,50 @@ fn main() {
         time::{Duration, Instant},
     };
     let args: Vec<_> = std::env::args().collect();
+    if args.get(1).is_some_and(|a| a == "--apply-update") {
+        if args.len() != 6 {
+            std::process::exit(2);
+        }
+        let result = args[4]
+            .parse::<u32>()
+            .map_err(|e| e.to_string())
+            .and_then(|pid| {
+                args[5]
+                    .parse::<u64>()
+                    .map_err(|e| e.to_string())
+                    .and_then(|start| updater::apply(&args[2], &args[3], pid, start))
+            });
+        if let Err(e) = result {
+            tray::error_box(&e);
+            std::process::exit(2);
+        }
+        return;
+    }
+    if args.iter().any(|a| a == "--update-check") {
+        tray::attach_if_needed();
+        match updater::check() {
+            Ok(Some(update)) => println!(
+                "Update {} available ({} bytes, SHA-256 {})",
+                update.label(),
+                update.size,
+                update.digest
+            ),
+            Ok(None) => println!("No newer stable Windows release"),
+            Err(e) => {
+                eprintln!("Update check failed: {e}");
+                std::process::exit(2);
+            }
+        }
+        return;
+    }
+    if args.iter().any(|a| a == "--ui-self-test") {
+        tray::attach_if_needed();
+        if let Err(e) = tray::run_ui_test() {
+            eprintln!("UI self-test failed: {e}");
+            std::process::exit(2);
+        }
+        return;
+    }
     if args.iter().any(|a| a == "--managed-self-test") {
         tray::attach_if_needed();
         if let Err(e) = runs::self_test() {

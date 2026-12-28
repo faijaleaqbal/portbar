@@ -40,3 +40,37 @@ jobs:
         with:
           name: portbar-windows-x64-phase1
           path: windows/target/release/portbar.exe
+  publish-windows:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/windows' && contains(github.event.head_commit.message, '[publish-windows]')
+    needs: windows
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: portbar-windows-x64-phase1
+          path: release-input
+      - name: Package verified Windows release
+        shell: pwsh
+        run: |
+          $version = ([regex]::Match((Get-Content windows/Cargo.toml -Raw), '(?m)^version = "([0-9]+\.[0-9]+\.[0-9]+)"')).Groups[1].Value
+          if (-not $version -or ([version]$version).Major -lt 1) { throw 'Only a verified stable version may be published.' }
+          New-Item -ItemType Directory -Path release-bundle -Force | Out-Null
+          Copy-Item release-input/portbar.exe release-bundle/portbar.exe
+          Copy-Item windows/README.md,windows/LICENSE,windows/packaging/*.ps1 release-bundle
+          Copy-Item release-input/portbar.exe portbar-windows-x64.exe
+          Compress-Archive -Path release-bundle/* -DestinationPath Portbar-Windows-x64.zip
+          @('portbar-windows-x64.exe','Portbar-Windows-x64.zip') | ForEach-Object { "$((Get-FileHash $_ -Algorithm SHA256).Hash.ToLowerInvariant())  $_" } | Set-Content SHA256SUMS.txt
+          "version=$version" >> $env:GITHUB_ENV
+      - name: Publish Windows tag and portable assets
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "windows-v$env:version"
+          gh release view $tag --repo "$env:GITHUB_REPOSITORY" 2>$null
+          if ($LASTEXITCODE -eq 0) { throw 'Refusing to overwrite an existing release' }
+          gh release create $tag Portbar-Windows-x64.zip portbar-windows-x64.exe SHA256SUMS.txt --repo "$env:GITHUB_REPOSITORY" --target "$env:GITHUB_SHA" --title "Portbar for Windows $env:version" --notes "Native Rust Windows build. Extract the ZIP and run portbar.exe. Unsigned; verify SHA256SUMS.txt. See README for installation, local logs, updater, and limitations." --latest=false
+          if ($LASTEXITCODE -ne 0) { throw 'Windows release publication failed' }
