@@ -36,6 +36,15 @@ jobs:
           $process = Start-Process -FilePath $exe -ArgumentList "--managed-self-test" -Wait -PassThru -NoNewWindow -RedirectStandardOutput managed.out -RedirectStandardError managed.err
           Get-Content managed.out, managed.err
           if ($process.ExitCode -ne 0) { throw "Managed script self-test failed" }
+      - name: Validate packaging scripts
+        shell: pwsh
+        run: |
+          foreach ($script in Get-ChildItem packaging/*.ps1) {
+            $tokens = $null
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($script.FullName, [ref]$tokens, [ref]$errors)
+            if ($errors.Count) { throw "Packaging script parse failed: $($script.Name): $errors" }
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: portbar-windows-x64-phase1
@@ -62,6 +71,12 @@ jobs:
           Copy-Item windows/README.md,windows/LICENSE,windows/packaging/*.ps1 release-bundle
           Copy-Item release-input/portbar.exe portbar-windows-x64.exe
           Compress-Archive -Path release-bundle/* -DestinationPath Portbar-Windows-x64.zip
+          Expand-Archive -LiteralPath Portbar-Windows-x64.zip -DestinationPath release-verify
+          foreach ($name in @('portbar.exe','README.md','LICENSE','Install-Portbar.ps1','Uninstall-Portbar.ps1')) {
+            if (-not (Test-Path -LiteralPath (Join-Path release-verify $name) -PathType Leaf)) { throw "Missing package entry: $name" }
+          }
+          if ((Get-FileHash release-verify/portbar.exe).Hash -ne (Get-FileHash portbar-windows-x64.exe).Hash) { throw 'ZIP binary differs from the direct asset' }
+          if ((Get-Item release-verify/portbar.exe).VersionInfo.FileVersion -ne $version) { throw 'PE version mismatch' }
           @('portbar-windows-x64.exe','Portbar-Windows-x64.zip') | ForEach-Object { "$((Get-FileHash $_ -Algorithm SHA256).Hash.ToLowerInvariant())  $_" } | Set-Content SHA256SUMS.txt
           "version=$version" >> $env:GITHUB_ENV
       - name: Publish Windows tag and portable assets
@@ -70,6 +85,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $tag = "windows-v$env:version"
+          $PSNativeCommandUseErrorActionPreference = $false
           gh release view $tag --repo "$env:GITHUB_REPOSITORY" 2>$null
           if ($LASTEXITCODE -eq 0) { throw 'Refusing to overwrite an existing release' }
           gh release create $tag Portbar-Windows-x64.zip portbar-windows-x64.exe SHA256SUMS.txt --repo "$env:GITHUB_REPOSITORY" --target "$env:GITHUB_SHA" --title "Portbar for Windows $env:version" --notes "Native Rust Windows build. Extract the ZIP and run portbar.exe. Unsigned; verify SHA256SUMS.txt. See README for installation, local logs, updater, and limitations." --latest=false

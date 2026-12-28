@@ -71,14 +71,16 @@ fn main() {
     fs::write(&icon, header).expect("generate icon");
     let icon_path = icon.to_string_lossy().replace('\\', "\\\\");
     let resource = out.join("portbar.rc");
+    let version = env!("CARGO_PKG_VERSION");
+    let version_numbers = version.replace('.', ",");
     fs::write(
         &resource,
         format!(
             r#"
 1 ICON "{icon_path}"
 1 VERSIONINFO
- FILEVERSION 0,5,0,0
- PRODUCTVERSION 0,5,0,0
+ FILEVERSION {version_numbers},0
+ PRODUCTVERSION {version_numbers},0
  FILEOS 0x40004
  FILETYPE 0x1
 BEGIN
@@ -88,7 +90,7 @@ BEGIN
   BEGIN
    VALUE "FileDescription", "Portbar for Windows\0"
    VALUE "ProductName", "Portbar\0"
-   VALUE "FileVersion", "0.5.0\0"
+   VALUE "FileVersion", "{version}\0"
    VALUE "OriginalFilename", "portbar.exe\0"
   END
  END

@@ -151,7 +151,13 @@ pub fn responds(addr: SocketAddr) -> bool {
 }
 /// Select LAN-accessible URLs only for wildcard or explicit local IPv4 listeners.
 pub fn lan_urls(s: &Service, local: &[Ipv4Addr]) -> Vec<String> {
-    let mut urls = BTreeSet::new();
+    let mut urls = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut add = |url: String| {
+        if seen.insert(url.clone()) {
+            urls.push(url);
+        }
+    };
     for ep in &s.endpoints {
         if ep.protocol != "TCP" {
             continue;
@@ -161,18 +167,18 @@ pub fn lan_urls(s: &Service, local: &[Ipv4Addr]) -> Vec<String> {
                 IpAddr::V4(v) if v.is_unspecified() => {
                     for ip in local {
                         if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local() {
-                            urls.insert(format!("http://{ip}:{}", ep.port));
+                            add(format!("http://{ip}:{}", ep.port));
                         }
                     }
                 }
                 IpAddr::V4(v) if !v.is_loopback() && local.contains(&v) => {
-                    urls.insert(format!("http://{v}:{}", ep.port));
+                    add(format!("http://{v}:{}", ep.port));
                 }
                 _ => {}
             }
         }
     }
-    urls.into_iter().collect()
+    urls
 }
 /// Return Win32 MOD bits and virtual key; support explicit Ctrl/Alt/Shift/Win plus A-Z, 0-9 or F1-F12.
 pub fn parse_hotkey(text: &str) -> Option<(u32, u32)> {
@@ -257,6 +263,11 @@ mod tests {
         assert!(!matches_search(&s, "3001"));
         let ip = Ipv4Addr::new(192, 168, 1, 6);
         assert_eq!(lan_urls(&s, &[ip]), vec!["http://192.168.1.6:3000"]);
+        let vpn = Ipv4Addr::new(100, 64, 1, 2);
+        assert_eq!(
+            lan_urls(&s, &[ip, vpn, ip]),
+            vec!["http://192.168.1.6:3000", "http://100.64.1.2:3000"]
+        );
         s.endpoints[0].address = "127.0.0.1".into();
         assert!(lan_urls(&s, &[ip]).is_empty());
         assert!(probe_targets(&s)[0].ip().is_loopback());
