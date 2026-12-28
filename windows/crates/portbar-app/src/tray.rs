@@ -656,16 +656,25 @@ unsafe fn paint(hwnd: HWND, state: &mut State) -> windows::core::Result<()> {
     let mut projects: BTreeMap<String, (Option<std::path::PathBuf>, Vec<&Service>)> =
         BTreeMap::new();
     for p in &state.prefs.pinned {
-        projects.insert(
-            p.to_string_lossy().to_lowercase(),
-            (Some(p.clone()), vec![]),
-        );
+        projects.insert(portbar_core::windows_path_key(p), (Some(p.clone()), vec![]));
     }
     for s in services {
-        let path = s.location.as_ref().map(|l| l.repo.clone());
+        let path = s.location.as_ref().map(|l| l.repo.clone()).or_else(|| {
+            let cwd = portbar_core::windows_path_key(s.root.cwd.as_deref()?);
+            state
+                .prefs
+                .pinned
+                .iter()
+                .filter(|p| {
+                    let key = portbar_core::windows_path_key(p);
+                    cwd == key || cwd.starts_with(&(key + "\\"))
+                })
+                .max_by_key(|p| p.as_os_str().len())
+                .cloned()
+        });
         let k = path
             .as_ref()
-            .map(|p| p.to_string_lossy().to_lowercase())
+            .map(|p| portbar_core::windows_path_key(p))
             .unwrap_or_else(|| "~other".into());
         projects.entry(k).or_insert((path, vec![])).1.push(s);
     }
@@ -687,19 +696,14 @@ unsafe fn paint(hwnd: HWND, state: &mut State) -> windows::core::Result<()> {
     for run in &visible_runs {
         let p = &run.script.cwd;
         projects
-            .entry(p.to_string_lossy().to_lowercase())
+            .entry(portbar_core::windows_path_key(p))
             .or_insert((Some(p.clone()), vec![]));
     }
     let mut projects: Vec<_> = projects.into_iter().collect();
     projects.sort_by_key(|(k, (p, rows))| {
         (
             p.as_ref()
-                .and_then(|p| {
-                    state.prefs.pinned.iter().position(|x| {
-                        x.to_string_lossy()
-                            .eq_ignore_ascii_case(&p.to_string_lossy())
-                    })
-                })
+                .and_then(|p| state.prefs.pinned.iter().position(|x| same_path(x, p)))
                 .unwrap_or(usize::MAX),
             std::cmp::Reverse(if state.prefs.sort_recent {
                 rows.iter()
@@ -1512,8 +1516,7 @@ unsafe fn popup(hwnd: HWND, menu: HMENU) -> i32 {
 }
 
 fn same_path(a: &std::path::Path, b: &std::path::Path) -> bool {
-    a.to_string_lossy()
-        .eq_ignore_ascii_case(&b.to_string_lossy())
+    portbar_core::windows_path_key(a) == portbar_core::windows_path_key(b)
 }
 fn project_scripts(
     path: &std::path::Path,

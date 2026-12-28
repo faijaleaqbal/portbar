@@ -162,6 +162,38 @@ pub fn log(id: &str) -> String {
     }
     String::new()
 }
+/// cmd.exe silently ignores inherited variables longer than 8191 UTF-16 code units.
+fn merge_paths(sources: &[String]) -> String {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = String::new();
+    let mut units = 0;
+    for source in sources {
+        let source = source.split('\0').next().unwrap_or("");
+        for path in std::env::split_paths(source) {
+            if path.as_os_str().is_empty() {
+                continue;
+            }
+            let key = portbar_core::windows_path_key(&path);
+            if !seen.insert(key) {
+                continue;
+            }
+            let Ok(part) = std::env::join_paths([path]) else {
+                continue;
+            };
+            let part = part.to_string_lossy();
+            let len = part.encode_utf16().count() + usize::from(!out.is_empty());
+            if units + len > 7900 {
+                continue;
+            }
+            if !out.is_empty() {
+                out.push(';');
+            }
+            out.push_str(&part);
+            units += len;
+        }
+    }
+    out
+}
 fn refreshed_path() -> String {
     use windows::{
         core::w,
@@ -171,6 +203,18 @@ fn refreshed_path() -> String {
         },
     };
     let mut paths = vec![];
+    if let Some(sys) = std::env::var_os("SystemRoot") {
+        let base = PathBuf::from(sys);
+        paths.push(format!(
+            "{};{}",
+            base.join("System32").display(),
+            base.display()
+        ));
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        paths.push(path.to_string_lossy().into_owned());
+    }
+
     for (key, sub) in [
         (
             HKEY_LOCAL_MACHINE,
@@ -193,15 +237,21 @@ fn refreshed_path() -> String {
         } == windows::Win32::Foundation::ERROR_SUCCESS
         {
             let n = (bytes as usize / 2).min(buffer.len()).saturating_sub(1);
-            paths.push(String::from_utf16_lossy(&buffer[..n]));
+            paths.push(String::from_utf16_lossy(
+                buffer[..n].split(|&u| u == 0).next().unwrap_or(&[]),
+            ));
         }
     }
-    if let Some(path) = std::env::var_os("PATH") {
-        paths.push(path.to_string_lossy().into_owned());
-    }
-    paths.join(";").replace('\0', "")
+    merge_paths(&paths)
 }
-pub fn start(script: Script) -> Result<String, String> {
+pub fn start(mut script: Script) -> Result<String, String> {
+    // cmd treats extended-local path prefixes as UNC. Preserve normal local cwd semantics.
+    let raw = script.cwd.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        if rest.as_bytes().get(1) == Some(&b':') && rest.encode_utf16().count() < 248 {
+            script.cwd = PathBuf::from(rest);
+        }
+    }
     if !script.cwd.is_dir() {
         return Err("Script folder not found".into());
     }
@@ -209,7 +259,12 @@ pub fn start(script: Script) -> Result<String, String> {
         return Err("Script too long".into());
     }
     let rs = list();
-    if rs.iter().any(|r| r.active() && r.script == script) {
+    if rs.iter().any(|r| {
+        r.active()
+            && r.script.name == script.name
+            && portbar_core::windows_path_key(&r.script.cwd)
+                == portbar_core::windows_path_key(&script.cwd)
+    }) {
         return Err("Script already running".into());
     }
     if rs.iter().filter(|r| r.active()).count() >= 8 {
@@ -671,6 +726,10 @@ mod tests {
     #[test]
     fn quoting_paths_and_names() {
         assert!(!refreshed_path().contains('\0'));
+        assert!(refreshed_path().encode_utf16().count() <= 7900);
+        let duplicate = r"C:\Program Files\nodejs;".repeat(400);
+        let merged = merge_paths(&[duplicate, r"c:\program files\NODEJS".into()]);
+        assert_eq!(merged, r"C:\Program Files\nodejs");
         let mut cmd = Command::new("cmd.exe");
         cmd.args(["/D", "/C", "exit /b 0"])
             .env("PATH", refreshed_path());
@@ -700,7 +759,11 @@ pub fn self_test() -> Result<(), String> {
             }
             thread::sleep(Duration::from_millis(100));
         }
-        Err(format!("Managed run condition timed out: {:?}", load(id)))
+        Err(format!(
+            "Managed run condition timed out: {:?}\nOutput: {}",
+            load(id),
+            log(id)
+        ))
     }
     let test = (|| {
         let script = Script {

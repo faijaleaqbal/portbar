@@ -56,8 +56,7 @@ fn file() -> Option<PathBuf> {
     )
 }
 fn equal(a: &Path, b: &Path) -> bool {
-    a.to_string_lossy()
-        .eq_ignore_ascii_case(&b.to_string_lossy())
+    portbar_core::windows_path_key(a) == portbar_core::windows_path_key(b)
 }
 impl Prefs {
     pub fn load() -> Self {
@@ -66,7 +65,10 @@ impl Prefs {
         };
         if std::fs::metadata(&p).is_ok_and(|m| m.len() <= 262144) {
             if let Ok(s) = std::fs::read_to_string(p) {
-                if let Ok(p) = serde_json::from_str(&s) {
+                if let Ok(mut p) = serde_json::from_str::<Self>(&s) {
+                    let mut seen = std::collections::BTreeSet::new();
+                    p.pinned
+                        .retain(|p| seen.insert(portbar_core::windows_path_key(p)));
                     return p;
                 }
             }

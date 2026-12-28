@@ -1,4 +1,29 @@
 pub mod scripts;
+
+/// Normalize Win32 and extended-length paths for UI identity without filesystem access.
+pub fn windows_path_key(path: &std::path::Path) -> String {
+    let text = path.to_string_lossy().replace('/', "\\");
+    let lower = text.to_ascii_lowercase();
+    let key = if let Some(rest) = lower.strip_prefix(r"\\?\unc\") {
+        format!(r"\\{rest}")
+    } else {
+        lower.strip_prefix(r"\\?\").unwrap_or(&lower).to_owned()
+    };
+    key.trim_end_matches('\\').to_owned()
+}
+#[cfg(test)]
+#[test]
+fn windows_path_identity() {
+    assert_eq!(
+        windows_path_key(std::path::Path::new(r"C:\Work\App")),
+        windows_path_key(std::path::Path::new(r"\\?\c:\work\app\"))
+    );
+    assert_eq!(
+        windows_path_key(std::path::Path::new(r"\\host\share")),
+        windows_path_key(std::path::Path::new(r"\\?\UNC\host\share"))
+    );
+}
+
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
