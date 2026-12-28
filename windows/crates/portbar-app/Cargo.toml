@@ -7,3 +7,6 @@ license.workspace = true
 portbar-core = {path="../portbar-core"}
 portbar-windows = {path="../portbar-windows"}
 serde_json = "1"
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "2.5"

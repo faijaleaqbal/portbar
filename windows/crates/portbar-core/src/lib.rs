@@ -432,7 +432,13 @@ pub fn fold(
             }
             let mine = &classes[&root];
             let theirs = &classes[&a];
-            if theirs.role == Role::Service && (mine.id == theirs.id || !mine.specific) {
+            // A desktop launcher can itself own a TCP/UDP endpoint. It is not
+            // the owner of independent developer listeners below it.
+            let same_runtime = matches!(mine.id.as_str(), "node" | "python" | "bun" | "deno")
+                && mine.id == theirs.id;
+            let related =
+                (theirs.specific && (mine.id == theirs.id || !mine.specific)) || same_runtime;
+            if theirs.role == Role::Service && related {
                 root = a
             } else {
                 break;
@@ -600,6 +606,27 @@ mod tests {
         let a = p(1, 0, "node.exe", &["node", "next"]);
         let b = p(2, 1, "node.exe", &["node", "vite"]);
         assert_eq!(fold(vec![a, b], &BTreeMap::new(), 2.0).len(), 2)
+    }
+    #[test]
+    fn unrelated_desktop_listener_does_not_swallow_child_servers() {
+        let mut parent = p(10, 0, "ChatGPT.exe", &["ChatGPT"]);
+        let mut node = p(11, 10, "node.exe", &["node", "-e", "serve"]);
+        let mut python = p(12, 10, "python.exe", &["python", "-m", "http.server"]);
+        for (proc, port) in [(&mut parent, 4000), (&mut node, 4001), (&mut python, 4002)] {
+            proc.endpoints.push(Endpoint {
+                protocol: "TCP".into(),
+                address: "127.0.0.1".into(),
+                port,
+            });
+        }
+        let services = fold(vec![parent, node, python], &BTreeMap::new(), 2.0);
+        assert_eq!(services.len(), 3);
+        assert!(services
+            .iter()
+            .any(|s| s.root.pid == 11 && s.kind.id == "node"));
+        assert!(services
+            .iter()
+            .any(|s| s.root.pid == 12 && s.kind.id == "python"));
     }
     #[test]
     fn git_worktree() {
