@@ -22,7 +22,12 @@ use windows::{
         Graphics::{
             Direct2D::{Common::*, *},
             DirectWrite::*,
-            Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND},
+            Dwm::{
+                DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_NONE,
+                DWMSBT_TRANSIENTWINDOW, DWMWA_BORDER_COLOR, DWMWA_SYSTEMBACKDROP_TYPE,
+                DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+            },
+            Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
             Gdi::{
                 BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromPoint,
                 MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
@@ -36,6 +41,8 @@ use windows::{
             Time::FileTimeToSystemTime,
         },
         UI::{
+            Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
+            Controls::MARGINS,
             HiDpi::{
                 GetDpiForWindow, SetProcessDpiAwarenessContext,
                 DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -95,6 +102,7 @@ struct Snapshot {
 #[derive(Clone, Copy)]
 struct Theme {
     bg: u32,
+    light: bool,
     card: u32,
     hover: u32,
     ink: u32,
@@ -121,6 +129,7 @@ fn theme() -> Theme {
     if light != 0 {
         Theme {
             bg: 0xf5f5f7,
+            light: true,
             card: 0xe9e9ec,
             hover: 0xe4e4e7,
             ink: 0x232326,
@@ -133,6 +142,7 @@ fn theme() -> Theme {
     } else {
         Theme {
             bg: 0x29292b,
+            light: false,
             card: 0x373739,
             hover: 0x39393c,
             ink: 0xf2f2f4,
@@ -144,8 +154,67 @@ fn theme() -> Theme {
         }
     }
 }
+// Windows 11's system-drawn Desktop Acrylic, not global window opacity.
+unsafe fn apply_glass(hwnd: HWND, requested: bool, th: Theme) -> bool {
+    let dark = i32::from(!th.light);
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_USE_IMMERSIVE_DARK_MODE,
+        (&dark as *const i32).cast(),
+        4,
+    );
+    let border: u32 = if th.light { 0x00d0d0d5 } else { 0x00545459 };
+    let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, (&border as *const u32).cast(), 4);
+    // Respect Windows transparency and high-contrast settings.
+    let mut transparency = 1u32;
+    let mut len = 4;
+    let _ = RegGetValueW(
+        HKEY_CURRENT_USER,
+        w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+        w!("EnableTransparency"),
+        RRF_RT_REG_DWORD,
+        None,
+        Some((&mut transparency as *mut u32).cast()),
+        Some(&mut len),
+    );
+    let mut hc = HIGHCONTRASTW {
+        cbSize: size_of::<HIGHCONTRASTW>() as u32,
+        ..Default::default()
+    };
+    let high_contrast = SystemParametersInfoW(
+        SPI_GETHIGHCONTRAST,
+        hc.cbSize,
+        Some((&mut hc as *mut HIGHCONTRASTW).cast()),
+        SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+    )
+    .is_ok()
+        && (hc.dwFlags & HCF_HIGHCONTRASTON) == HCF_HIGHCONTRASTON;
+    let backdrop = if requested && transparency != 0 && !high_contrast {
+        DWMSBT_TRANSIENTWINDOW
+    } else {
+        DWMSBT_NONE
+    };
+    let ok = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_SYSTEMBACKDROP_TYPE,
+        &backdrop as *const _ as *const std::ffi::c_void,
+        std::mem::size_of_val(&backdrop) as u32,
+    )
+    .is_ok();
+    let glass = ok && backdrop == DWMSBT_TRANSIENTWINDOW;
+    let margin = if glass { -1 } else { 0 };
+    let margins = MARGINS {
+        cxLeftWidth: margin,
+        cxRightWidth: margin,
+        cyTopHeight: margin,
+        cyBottomHeight: margin,
+    };
+    let extended = DwmExtendFrameIntoClientArea(hwnd, &margins).is_ok();
+    glass && extended
+}
 struct Renderer {
     factory: ID2D1Factory,
+    glass: bool,
     mono: IDWriteTextFormat,
     target: ID2D1HwndRenderTarget,
     normal: IDWriteTextFormat,
@@ -156,7 +225,8 @@ struct Renderer {
     height: f32,
 }
 impl Renderer {
-    unsafe fn new(hwnd: HWND) -> windows::core::Result<Self> {
+    unsafe fn new(hwnd: HWND, requested: bool) -> windows::core::Result<Self> {
+        let glass = apply_glass(hwnd, requested, theme());
         let mut rc = RECT::default();
         GetClientRect(hwnd, &mut rc)?;
         let dpi = GetDpiForWindow(hwnd).max(96) as f32;
@@ -167,6 +237,14 @@ impl Renderer {
         let write: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
         let target = factory.CreateHwndRenderTarget(
             &D2D1_RENDER_TARGET_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: if glass {
+                        D2D1_ALPHA_MODE_PREMULTIPLIED
+                    } else {
+                        D2D1_ALPHA_MODE_IGNORE
+                    },
+                },
                 dpiX: dpi,
                 dpiY: dpi,
                 ..Default::default()
@@ -208,6 +286,7 @@ impl Renderer {
         mono.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
         Ok(Self {
             factory,
+            glass,
             mono,
             target,
             normal: fmt(13., DWRITE_FONT_WEIGHT_MEDIUM)?,
@@ -235,7 +314,11 @@ impl Renderer {
         }
     }
     unsafe fn box_round(&self, r: D2D_RECT_F, radius: f32, c: u32) {
-        if let Ok(b) = self.target.CreateSolidColorBrush(&color(c), None) {
+        let mut fill = color(c);
+        if self.glass && matches!(c, 0x373739 | 0x39393c | 0xe9e9ec | 0xe4e4e7) {
+            fill.a = 0.72;
+        }
+        if let Ok(b) = self.target.CreateSolidColorBrush(&fill, None) {
             self.target.FillRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
                     rect: r,
@@ -454,7 +537,8 @@ fn is_hovered(c: Option<Click>, k: Key) -> bool {
 }
 unsafe fn paint(hwnd: HWND, state: &mut State) -> windows::core::Result<()> {
     if state.renderer.is_none() {
-        state.renderer = Some(Renderer::new(hwnd)?);
+        state.renderer =
+            Some(Renderer::new(hwnd, state.prefs.glass).or_else(|_| Renderer::new(hwnd, false))?);
     }
     let snapshot = snap(state);
     let r = state.renderer.as_ref().unwrap();
@@ -484,7 +568,27 @@ unsafe fn paint(hwnd: HWND, state: &mut State) -> windows::core::Result<()> {
     state.hits.clear();
     state.paths.clear();
     r.target.BeginDraw();
-    r.target.Clear(Some(&color(th.bg)));
+    let mut base = color(th.bg);
+    if r.glass {
+        base.a = 0.30;
+    }
+    r.target.Clear(Some(&base));
+    if r.glass {
+        let mut edge = color(if th.light { 0xffffff } else { 0xb1b5bf });
+        edge.a = 0.25;
+        if let Ok(brush) = r.target.CreateSolidColorBrush(&edge, None) {
+            r.target.DrawRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: rect(0.5, 0.5, w - 0.5, h - 0.5),
+                    radiusX: 8.,
+                    radiusY: 8.,
+                },
+                &brush,
+                1.,
+                None,
+            );
+        }
+    }
     // Exact reference hierarchy: small lowercase title, service/port summary, add and ellipsis.
     r.txt("portbar", &r.title, rect(14., 8., 110., 30.), th.ink);
     r.txt(
@@ -1282,6 +1386,8 @@ unsafe fn toggles(hwnd: HWND) {
         (15, "Show uptime", p.show_uptime),
         (16, "Show project icons", p.show_project_icons),
         (17, "Show Other group", p.show_other),
+        (18, "Glassy background", p.glass),
+        (19, "Start with Windows", crate::startup::enabled()),
     ] {
         let buf = wide(label);
         let _ = AppendMenuW(
@@ -1296,7 +1402,8 @@ unsafe fn toggles(hwnd: HWND) {
     match popup(hwnd, menu) {
         1 => action(hwnd, Click::Add),
         2 => action(hwnd, Click::Quit),
-        id @ 11..=17 => {
+        19 => toggle_startup(hwnd),
+        id @ 11..=18 => {
             with_state(|s| {
                 match id {
                     11 => s.prefs.compact = !s.prefs.compact,
@@ -1306,6 +1413,10 @@ unsafe fn toggles(hwnd: HWND) {
                     15 => s.prefs.show_uptime = !s.prefs.show_uptime,
                     16 => s.prefs.show_project_icons = !s.prefs.show_project_icons,
                     17 => s.prefs.show_other = !s.prefs.show_other,
+                    18 => {
+                        s.prefs.glass = !s.prefs.glass;
+                        s.renderer = None;
+                    }
                     _ => {}
                 }
                 let _ = s.prefs.save();
@@ -1360,6 +1471,19 @@ unsafe fn project_menu(hwnd: HWND, index: usize) {
         _ => {}
     }
 }
+unsafe fn toggle_startup(hwnd: HWND) {
+    if let Err(err) = crate::startup::set_enabled(!crate::startup::enabled()) {
+        let msg = wide(&err);
+        with_state(|s| s.modal = true);
+        MessageBoxW(
+            hwnd,
+            PCWSTR(msg.as_ptr()),
+            w!("Portbar startup"),
+            MB_OK | MB_ICONERROR,
+        );
+        with_state(|s| s.modal = false);
+    }
+}
 unsafe fn context(hwnd: HWND, k: Option<Key>) {
     with_state(|s| s.modal = true);
     let selection = if let Some(k) = k {
@@ -1391,6 +1515,19 @@ unsafe fn context(hwnd: HWND, k: Option<Key>) {
         }
     } else {
         let _ = AppendMenuW(menu, MF_STRING, 5, w!("Open Portbar"));
+        let _ = AppendMenuW(menu, MF_STRING, 12, w!("Preferences"));
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING
+                | if crate::startup::enabled() {
+                    MF_CHECKED
+                } else {
+                    MF_UNCHECKED
+                },
+            13,
+            w!("Start with Windows"),
+        );
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, 6, w!("Quit"));
     }
     let mut p = POINT::default();
@@ -1433,6 +1570,11 @@ unsafe fn context(hwnd: HWND, k: Option<Key>) {
     } else {
         match command {
             5 => show(hwnd),
+            12 => {
+                show(hwnd);
+                toggles(hwnd);
+            }
+            13 => toggle_startup(hwnd),
             6 => {
                 let _ = DestroyWindow(hwnd);
             }
@@ -1668,7 +1810,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             }
             LRESULT(0)
         }
-        WM_SETTINGCHANGE => {
+        WM_SETTINGCHANGE | WM_THEMECHANGED | WM_DWMCOMPOSITIONCHANGED => {
             with_state(|s| s.renderer = None);
             let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
@@ -1831,14 +1973,16 @@ pub fn attach_if_needed() {
         }
     }
 }
-pub fn run(qa: bool) -> Result<(), String> {
+pub fn run(qa: bool, startup: bool) -> Result<(), String> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let mutex = CreateMutexW(None, false, w!("Local\\Portbar.Native.SingleInstance"))
             .map_err(|e| e.to_string())?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            if let Ok(wnd) = FindWindowW(CLASS, PCWSTR::null()) {
-                let _ = PostMessageW(wnd, WM_SHOW, WPARAM(0), LPARAM(0));
+            if !startup {
+                if let Ok(wnd) = FindWindowW(CLASS, PCWSTR::null()) {
+                    let _ = PostMessageW(wnd, WM_SHOW, WPARAM(0), LPARAM(0));
+                }
             }
             let _ = CloseHandle(mutex);
             return Ok(());
@@ -1849,6 +1993,7 @@ pub fn run(qa: bool) -> Result<(), String> {
         let class = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(procedure),
+            style: CS_DROPSHADOW,
             hInstance: inst,
             hIcon: icon,
             hIconSm: icon,
@@ -1927,7 +2072,10 @@ pub fn run(qa: bool) -> Result<(), String> {
         });
         let id = hwnd.0 as usize;
         let task = thread::spawn(move || worker(shared, running, id));
-        show(hwnd);
+        // Ordinary launches stay hidden in the notification area. QA is explicit.
+        if qa {
+            show(hwnd);
+        }
         let mut m = MSG::default();
         loop {
             let got = GetMessageW(&mut m, HWND::default(), 0, 0).0;

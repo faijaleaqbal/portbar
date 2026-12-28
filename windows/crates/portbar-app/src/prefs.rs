@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 #[serde(default)]
 pub struct Prefs {
     pub compact: bool,
+    pub glass: bool,
     pub show_command: bool,
     pub show_sparkline: bool,
     pub show_memory: bool,
@@ -16,6 +17,7 @@ impl Default for Prefs {
     fn default() -> Self {
         Self {
             compact: false,
+            glass: true,
             show_command: true,
             show_sparkline: true,
             show_memory: false,

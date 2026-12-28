@@ -6,6 +6,8 @@ mod control;
 #[cfg(windows)]
 mod prefs;
 #[cfg(windows)]
+mod startup;
+#[cfg(windows)]
 mod tray;
 #[cfg(not(windows))]
 fn main() {
@@ -20,7 +22,10 @@ fn main() {
     };
     let args: Vec<_> = std::env::args().collect();
     if !args.iter().any(|a| a == "--dump" || a == "--self-test") {
-        if let Err(e) = tray::run(args.iter().any(|a| a == "--qa-panel")) {
+        if let Err(e) = tray::run(
+            args.iter().any(|a| a == "--qa-panel"),
+            args.iter().any(|a| a == "--startup"),
+        ) {
             tray::error_box(&format!("Portbar could not start: {e}"));
         }
         return;
