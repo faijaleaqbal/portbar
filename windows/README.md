@@ -2,8 +2,8 @@
 
 Native Rust Win32/Direct2D development service monitor, inspired by [portbar](https://github.com/faijaleaqbal/portbar). Original upstream by Matyáš Černý (MIT, licence retained).
 
-## Phase 1 preview (0.2.0)
-Run `portbar.exe` normally to open the native panel and register the four-dot notification-area icon. Closing the panel or pressing Escape hides it; the scanner continues refreshing every 2 seconds. Click the tray icon to reopen, or right-click it to quit. A second launch opens the existing panel. Click a service to open its local HTTP URL, click the arrow for details, right-click for available commands. Stop and Force stop always ask before acting and revalidate PID, creation time, and ownership. Unmanaged console services cannot safely receive a broadcast Ctrl-C; Stop sends WM_CLOSE to their own windows when available, waits 3 seconds, then terminates remaining verified members.
+## Mac-layout preview (0.2.1)
+Run `portbar.exe` normally to open the native panel and register the four-dot notification-area icon. Closing the panel or pressing Escape hides it; the scanner continues refreshing every 2 seconds. Click the tray icon to reopen, or right-click it to quit. A second launch opens the existing panel. Click a service row to expand details inline, or click a port pill to open that specific port. Hover for open/stop and right-click for available commands. Add a project using +; use the header menu to control density and display preferences. Stop and Force stop always ask before acting and revalidate PID, creation time, and ownership. Unmanaged console services cannot safely receive a broadcast Ctrl-C; Stop sends WM_CLOSE to their own windows when available, waits 3 seconds, then terminates remaining verified members.
 
 Build on x64 Windows with Rust stable:
 ```powershell

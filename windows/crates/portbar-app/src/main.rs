@@ -1,6 +1,10 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 #[cfg(windows)]
+mod brands_data;
+#[cfg(windows)]
 mod control;
+#[cfg(windows)]
+mod prefs;
 #[cfg(windows)]
 mod tray;
 #[cfg(not(windows))]
@@ -16,7 +20,7 @@ fn main() {
     };
     let args: Vec<_> = std::env::args().collect();
     if !args.iter().any(|a| a == "--dump" || a == "--self-test") {
-        if let Err(e) = tray::run() {
+        if let Err(e) = tray::run(args.iter().any(|a| a == "--qa-panel")) {
             tray::error_box(&format!("Portbar could not start: {e}"));
         }
         return;

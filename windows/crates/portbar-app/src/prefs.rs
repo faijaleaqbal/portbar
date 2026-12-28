@@ -1,0 +1,73 @@
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Prefs {
+    pub compact: bool,
+    pub show_command: bool,
+    pub show_sparkline: bool,
+    pub show_memory: bool,
+    pub show_uptime: bool,
+    pub show_project_icons: bool,
+    pub show_other: bool,
+    pub pinned: Vec<PathBuf>,
+}
+impl Default for Prefs {
+    fn default() -> Self {
+        Self {
+            compact: false,
+            show_command: true,
+            show_sparkline: true,
+            show_memory: false,
+            show_uptime: true,
+            show_project_icons: true,
+            show_other: true,
+            pinned: vec![],
+        }
+    }
+}
+fn file() -> Option<PathBuf> {
+    Some(
+        PathBuf::from(std::env::var_os("APPDATA")?)
+            .join("Portbar")
+            .join("settings.json"),
+    )
+}
+fn equal(a: &Path, b: &Path) -> bool {
+    a.to_string_lossy()
+        .eq_ignore_ascii_case(&b.to_string_lossy())
+}
+impl Prefs {
+    pub fn load() -> Self {
+        let Some(p) = file() else {
+            return Self::default();
+        };
+        if std::fs::metadata(&p).is_ok_and(|m| m.len() <= 262144) {
+            if let Ok(s) = std::fs::read_to_string(p) {
+                if let Ok(p) = serde_json::from_str(&s) {
+                    return p;
+                }
+            }
+        }
+        Self::default()
+    }
+    pub fn save(&self) -> Result<(), String> {
+        let p = file().ok_or("APPDATA is unavailable")?;
+        std::fs::create_dir_all(p.parent().ok_or("Invalid settings location")?)
+            .map_err(|e| e.to_string())?;
+        let data = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
+        std::fs::write(&p, data).map_err(|e| e.to_string())
+    }
+    pub fn is_pinned(&self, path: &Path) -> bool {
+        self.pinned.iter().any(|p| equal(p, path))
+    }
+    pub fn pin(&mut self, path: PathBuf) {
+        let p = path.canonicalize().unwrap_or(path);
+        if !self.is_pinned(&p) && self.pinned.len() < 128 {
+            self.pinned.push(p)
+        }
+    }
+    pub fn unpin(&mut self, path: &Path) {
+        self.pinned.retain(|p| !equal(p, path))
+    }
+}
